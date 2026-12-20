@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 520" width="680" height="520" role="img" aria-label="MiniSkydive architecture and latency chain">
+  <title>MiniSkydive 架构与延迟链路</title>
+  <desc>macOS App 通过本地 WebSocket 连接 Python brain，brain 内经语音链路、会话监控、Agent 循环、上下文记忆与 LLM 客户端，再经 HTTPS 与 SSE 调用 DeepSeek 或 hy4-flash 模型。</desc>
+  <defs>
+    <marker id="arrowhead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="#6b7785" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <rect x="0.5" y="0.5" width="679" height="519" rx="12" fill="#ffffff" stroke="#e3e8ef"/>
+
+    <rect x="150" y="40" width="380" height="76" rx="8" fill="#eef6ff" stroke="#a5c8ff" stroke-width="1"/>
+    <text x="340" y="64" text-anchor="middle" dominant-baseline="central" font-size="14" font-weight="600" fill="#0b3f6e">macOS App（SwiftUI）</text>
+    <text x="340" y="88" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#1f4e79">24k 麦克风 · 变化门控截屏 · CGEvent 点击/打字 · 悬浮条/墨迹</text>
+
+    <line x1="340" y1="116" x2="340" y2="164" stroke="#6b7785" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+    <text x="348" y="142" dominant-baseline="central" font-size="12" fill="#57606a">本地 WS 127.0.0.1:8790：音频 · JPEG 帧 · 事件</text>
+
+    <rect x="40" y="168" width="600" height="210" rx="14" fill="#eef6ff" stroke="#a5c8ff" stroke-width="1"/>
+    <text x="60" y="190" dominant-baseline="central" font-size="14" font-weight="600" fill="#0b3f6e">Python brain（本机 127.0.0.1:8790，uvicorn）</text>
+    <text x="620" y="190" text-anchor="end" dominant-baseline="central" font-size="12" fill="#1f4e79">FastAPI · WebSocket · 无状态重启</text>
+
+    <g>
+      <rect x="60" y="208" width="176" height="62" rx="8" fill="#ffffff" stroke="#b9c8d8" stroke-width="1"/>
+      <text x="148" y="230" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">语音链路</text>
+      <text x="148" y="250" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">VAD · SenseVoice · 早执行</text>
+    </g>
+    <g>
+      <rect x="252" y="208" width="176" height="62" rx="8" fill="#ffffff" stroke="#b9c8d8" stroke-width="1"/>
+      <text x="340" y="230" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">会话与监控</text>
+      <text x="340" y="250" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">WS 会话 · 屏幕变化门控</text>
+    </g>
+    <g>
+      <rect x="444" y="208" width="176" height="62" rx="8" fill="#ffffff" stroke="#b9c8d8" stroke-width="1"/>
+      <text x="532" y="230" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">执行器</text>
+      <text x="532" y="250" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">App 优先，本地回退</text>
+    </g>
+    <g>
+      <rect x="60" y="288" width="176" height="62" rx="8" fill="#ffffff" stroke="#b9c8d8" stroke-width="1"/>
+      <text x="148" y="310" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">Agent 主循环</text>
+      <text x="148" y="330" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">fast 动作流 → reflect</text>
+    </g>
+    <g>
+      <rect x="252" y="288" width="176" height="62" rx="8" fill="#ffffff" stroke="#b9c8d8" stroke-width="1"/>
+      <text x="340" y="310" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">上下文记忆</text>
+      <text x="340" y="330" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">只追加 + KV 前缀 + 压缩</text>
+    </g>
+    <g>
+      <rect x="444" y="288" width="176" height="62" rx="8" fill="#ffffff" stroke="#b9c8d8" stroke-width="1"/>
+      <text x="532" y="310" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">LLM 客户端</text>
+      <text x="532" y="330" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">httpx 复用 · SSE 流式</text>
+    </g>
+
+    <line x1="340" y1="378" x2="340" y2="420" stroke="#6b7785" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+    <text x="348" y="400" dominant-baseline="central" font-size="12" fill="#57606a">HTTPS · SSE 流式 · 每步带截图，TTFT 0.4–1.0s</text>
+
+    <rect x="120" y="424" width="440" height="76" rx="8" fill="#fff5e6" stroke="#e0b05e" stroke-width="1"/>
+    <text x="340" y="448" text-anchor="middle" dominant-baseline="central" font-size="14" font-weight="600" fill="#7a4a00">模型：deepseek-flash（当前）｜hy4-flash｜本地 Holo3</text>
+    <text x="340" y="470" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#8a5a1a">OpenAI 兼容 /chat/completions · reasoning_effort=none</text>
+  </g>
+</svg>

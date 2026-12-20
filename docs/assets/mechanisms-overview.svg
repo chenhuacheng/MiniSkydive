@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 758" width="680" height="758" role="img" aria-label="MiniSkydive screenshot, speed, memory and connection reuse mechanisms">
+  <title>MiniSkydive 四大机制框图</title>
+  <desc>从截图策略、速度控制、Memory 上下文到传输连接复用的四层机制与实测阈值。</desc>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <rect x="0.5" y="0.5" width="679" height="757" rx="12" fill="#ffffff" stroke="#e3e8ef"/>
+
+    <rect x="40" y="40" width="600" height="164" rx="12" fill="#eef6ff" stroke="#a5c8ff" stroke-width="1"/>
+    <text x="60" y="60" dominant-baseline="central" font-size="14" font-weight="600" fill="#0b3f6e">① 截图策略：变化门控 + 按需拉帧</text>
+    <rect x="60" y="72" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="148" y="90" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">App 采集层</text>
+    <text x="148" y="109" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">8fps 采样 · 0.22s 限流</text>
+    <rect x="252" y="72" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="340" y="90" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">变化门控 diff</text>
+    <text x="340" y="109" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">≥0.4% 发帧 否则 2s 心跳</text>
+    <rect x="444" y="72" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="532" y="90" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">压缩与裁剪</text>
+    <text x="532" y="109" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">1280px q0.58 · 均 109KB</text>
+    <rect x="60" y="134" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="148" y="152" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">掩码防自触发</text>
+    <text x="148" y="171" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">菜单栏 + 悬浮条掩码</text>
+    <rect x="252" y="134" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="340" y="152" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">按需 fresh 帧</text>
+    <text x="340" y="171" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">动作后 SCScreenshot 拉取</text>
+    <rect x="444" y="134" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="532" y="152" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">多帧仅限动画</text>
+    <text x="532" y="171" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">≤5 帧 · 中间帧 640px</text>
+
+    <rect x="40" y="218" width="600" height="164" rx="12" fill="#eef6ff" stroke="#a5c8ff" stroke-width="1"/>
+    <text x="60" y="238" dominant-baseline="central" font-size="14" font-weight="600" fill="#0b3f6e">② 速度控制：把等待叠到说话与生成期间</text>
+    <rect x="60" y="250" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="148" y="268" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">语音链路</text>
+    <text x="148" y="287" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">VAD → SenseVoice ~50ms</text>
+    <rect x="252" y="250" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="340" y="268" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">早执行 partial</text>
+    <text x="340" y="287" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">边听边推测动作</text>
+    <rect x="444" y="250" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="532" y="268" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">流式动作</text>
+    <text x="532" y="287" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">逐行执行 · 不整段等</text>
+    <rect x="60" y="312" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="148" y="330" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">事件唤醒 wait</text>
+    <text x="148" y="349" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">新帧/语音 &lt;1ms 唤醒</text>
+    <rect x="252" y="312" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="340" y="330" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">帧复用</text>
+    <text x="340" y="349" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">2s 内 diff&lt;1.5% 复用</text>
+    <rect x="444" y="312" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="532" y="330" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">reflect 关思考</text>
+    <text x="532" y="349" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">effort=none 0.4–1.0s</text>
+
+    <rect x="40" y="396" width="600" height="164" rx="12" fill="#eef6ff" stroke="#a5c8ff" stroke-width="1"/>
+    <text x="60" y="416" dominant-baseline="central" font-size="14" font-weight="600" fill="#0b3f6e">③ Memory：append-only 前缀 + 旧图回收</text>
+    <rect x="60" y="428" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="148" y="446" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">只追加回合</text>
+    <text x="148" y="465" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">KV 前缀 100% 对齐</text>
+    <rect x="252" y="428" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="340" y="446" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">旧图裁剪</text>
+    <text x="340" y="465" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">结束 &gt;6 图 → 留最近 3 帧</text>
+    <rect x="444" y="428" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="532" y="446" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">窗口驱逐</text>
+    <text x="532" y="465" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">90% 触发 摘要压到 50%</text>
+    <rect x="60" y="490" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="148" y="508" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">图片 token 估算</text>
+    <text x="148" y="527" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">max(512, w*h/600)</text>
+    <rect x="252" y="490" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="340" y="508" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">历史归档</text>
+    <text x="340" y="527" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">磁盘保留 + recall 查</text>
+    <rect x="444" y="490" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="532" y="508" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">去重上传</text>
+    <text x="532" y="527" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">cache:// 仅网关支持</text>
+
+    <rect x="40" y="574" width="600" height="164" rx="12" fill="#eef6ff" stroke="#a5c8ff" stroke-width="1"/>
+    <text x="60" y="594" dominant-baseline="central" font-size="14" font-weight="600" fill="#0b3f6e">④ 传输与连接复用：实测 27% → 修后 ~100%</text>
+    <rect x="60" y="606" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="148" y="624" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">App↔brain</text>
+    <text x="148" y="643" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">本地 WS 127.0.0.1:8790</text>
+    <rect x="252" y="606" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="340" y="624" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">httpx 连接池</text>
+    <text x="340" y="643" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">HTTP/1.1 keep-alive</text>
+    <rect x="444" y="606" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="532" y="624" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">两层超时</text>
+    <text x="532" y="643" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">httpx 5s · 服务端 ~60s</text>
+    <rect x="60" y="668" width="176" height="54" rx="8" fill="#fff4e0" stroke="#e0b05e" stroke-width="1"/>
+    <text x="148" y="686" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#7a4a00">fast 流式早退</text>
+    <text x="148" y="705" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#8a5a1a">[DONE] 即 break → 丢连接</text>
+    <rect x="252" y="668" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="340" y="686" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">修法一：读到 EOF</text>
+    <text x="340" y="705" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">连接回池 · 复用率↑</text>
+    <rect x="444" y="668" width="176" height="54" rx="8" fill="#ffffff" stroke="#c3d0de" stroke-width="1"/>
+    <text x="532" y="686" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="600" fill="#1f2328">修法二：失效重试</text>
+    <text x="532" y="705" text-anchor="middle" dominant-baseline="central" font-size="12" fill="#57606a">断连错误重发一次</text>
+  </g>
+</svg>
