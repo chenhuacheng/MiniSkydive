@@ -110,6 +110,8 @@ class SkyDiveRuntime:
         self._last_reflection: ReflectionDecision | None = None
         self._started_at = time.time()
         self._tasks_processed = 0
+        self._user_request_count = 0
+        self._active_watch_items: list[str] = []
         self.last_action_finished_at: float = 0.0
         self._pending_partial_text: str | None = None
         self._early_instant_history: set[str] = set()
@@ -564,6 +566,8 @@ class SkyDiveRuntime:
             await asyncio.gather(task, return_exceptions=True)
         self._active_task = None
         self._current_goal = None
+        if reason in ("user_esc", "user_stop") or reason.startswith("nack:"):
+            self._active_watch_items.clear()
         self._state = "idle"
         self._cancel_event.clear()
         self.last_action_finished_at = time.monotonic()
@@ -896,6 +900,7 @@ class SkyDiveRuntime:
 
         if not proactive_watch and not early_partial:
             self._tasks_processed += 1
+            self._user_request_count += 1
             await self._emit("task.started", goal=goal, source=source)
 
         # Capture/prepare initial screenshot for this turn
@@ -1015,11 +1020,19 @@ class SkyDiveRuntime:
                 elif step == 1 and proactive_watch:
                     attach_frame = initial_frame
                     pin_turn = False
+                    active_watch_block = (
+                        "Active pending watches/tasks (keep monitoring these; do NOT repeat already-resolved alerts):\n"
+                        + "\n".join(f"- {item}" for item in self._active_watch_items)
+                        + "\n"
+                        if self._active_watch_items
+                        else ""
+                    )
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
                         f"Timestamp: {format_ts()}\n"
                         f"Trigger: proactive_screen_change (changed_area={change_ratio * 100:.1f}%)\n"
                         f"{_res_note(attach_frame)}"
+                        f"{active_watch_block}"
                         "The screen visually changed while you are observing live. Compare this new screenshot against the previous screenshot(s) in the conversation.\n"
                         "If the user asked you to monitor, watch, or report/narrate screen changes (or if an active interaction/condition calls for a response), immediately report what changed via `say \"...\"` (plus `done`) or take ONE action; output `noop` ONLY when no watch/narration is active and no proactive assistance is needed."
                     )
@@ -1150,18 +1163,31 @@ class SkyDiveRuntime:
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
                 post_action_stale_note = ""
-                evicted_fast = self.memory.append_user(
-                    fast_user_text,
-                    frame=attach_frame,
-                    extra_frames=attach_extra_frames or None,
-                    tag="initial_fast_action" if pin_turn else f"fast_prompt_step_{step}",
-                    pinned=pin_turn,
-                )
-                if evicted_fast:
-                    st = self.memory.stats()
-                    self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+                ephemeral_probe = step == 1 and (proactive_watch or early_partial)
 
-                action_messages = self.memory.messages()
+                def _commit_ephemeral_user() -> None:
+                    if self.memory.append_user(
+                        fast_user_text, frame=attach_frame, extra_frames=attach_extra_frames or None, tag=f"fast_prompt_step_{step}"
+                    ):
+                        st = self.memory.stats()
+                        self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+
+                if ephemeral_probe:
+                    action_messages = self.memory.messages_with_ephemeral_user(
+                        fast_user_text, frame=attach_frame, extra_frames=attach_extra_frames or None
+                    )
+                else:
+                    evicted_fast = self.memory.append_user(
+                        fast_user_text,
+                        frame=attach_frame,
+                        extra_frames=attach_extra_frames or None,
+                        tag="initial_fast_action" if pin_turn else f"fast_prompt_step_{step}",
+                        pinned=pin_turn,
+                    )
+                    if evicted_fast:
+                        st = self.memory.stats()
+                        self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+                    action_messages = self.memory.messages()
 
                 parser = LineActionParser()
                 raw_chunks: list[str] = []
@@ -1250,14 +1276,17 @@ class SkyDiveRuntime:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
                     # Lossless interrupt commit: record already-executed lines so KV cache & action state stay intact!
-                    executed_lines = [r.command.raw for r in step_results]
+                    executed_lines = [r.command.raw for r in step_results if r.command.verb != "noop"]
                     partial_reply = (
                         "\n".join(executed_lines) + "\n# interrupted by user"
                         if executed_lines
                         else "# interrupted by user before any action executed"
                     )
                     self.history.log_actions(step, partial_reply, step_results, ttft_ms=self.llm.last_ttft_ms)
-                    self.memory.append_assistant(partial_reply, tag=f"fast_interrupted_step_{step}")
+                    if not ephemeral_probe or executed_lines:
+                        if ephemeral_probe:
+                            _commit_ephemeral_user()
+                        self.memory.append_assistant(partial_reply, tag=f"fast_interrupted_step_{step}")
                     raise
 
                 if self._cancel_event.is_set():
@@ -1270,9 +1299,6 @@ class SkyDiveRuntime:
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
 
-                # Pure append of fast-action assistant reply -> keeps prefix 100% intact for low-think reflector!
-                self.memory.append_assistant(raw_action_text, tag=f"fast_reply_step_{step}")
-
                 # Early partial-speech speculative step: execute at most 1 safe prep action,
                 # capture the updated post-action frame, and return immediately without slow reflection.
                 if early_partial:
@@ -1283,6 +1309,8 @@ class SkyDiveRuntime:
                         and not r.error
                     ]
                     if executed_safe:
+                        _commit_ephemeral_user()
+                        self.memory.append_assistant(raw_action_text, tag=f"fast_reply_step_{step}")
                         acted_any = True
                         if any(r.command.verb not in _OVERLAY_VERBS for r in executed_safe):
                             if self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
@@ -1306,8 +1334,8 @@ class SkyDiveRuntime:
                     })
                     break
 
-                # Proactive screen watch returning `noop` silently stores the screen frame in 128K memory
-                # and skips the slow reflector completely (zero UI flicker, zero extra latency).
+                # Proactive screen watch returning `noop` keeps rolling memory 100% unpolluted (Design 3):
+                # frame is still archived on disk in HistoryStore, while KV-cache prefix stays untouched!
                 has_real_action = any(r.command.verb != "noop" for r in step_results)
                 if proactive_watch and step == 1 and not has_real_action:
                     final_status = "noop"
@@ -1319,6 +1347,10 @@ class SkyDiveRuntime:
                         "reflection": None,
                     })
                     break
+
+                if ephemeral_probe:
+                    _commit_ephemeral_user()
+                self.memory.append_assistant(raw_action_text, tag=f"fast_reply_step_{step}")
 
                 if proactive_watch and step == 1 and has_real_action:
                     acted_any = True
@@ -1443,8 +1475,11 @@ class SkyDiveRuntime:
                 ):
                     needs_reflect = False
 
-                # Proactive screen-watch pure commentary (`say` without GUI clicks/errors/escalate)
-                # finishes in fast mode immediately so continuous live narration ("watch & speak") stays fluid.
+                # Proactive screen-watch pure commentary/alert (`say` without GUI clicks/errors/escalate):
+                # `say "..."` already streamed immediately to the user (0ms added alert latency).
+                # Design 2: when the user has prior active requests in this session, run low-think System 2
+                # state cleanup right after speaking to remove ONLY the fulfilled alert while preserving
+                # every unfinished outer/nested watch task verbatim!
                 if (
                     proactive_watch
                     and has_real_action
@@ -1452,6 +1487,29 @@ class SkyDiveRuntime:
                     and not had_error
                     and not fast_escalated
                 ):
+                    spoken_lines = [
+                        str(r.command.args.get("text", "")).strip()
+                        for r in step_results
+                        if r.command.verb == "say" and str(r.command.args.get("text", "")).strip()
+                    ]
+                    if spoken_lines and self._user_request_count > 0 and not self._cancel_event.is_set():
+                        cleanup = await self.reflector.cleanup_proactive_state(
+                            spoken_summary="\n".join(spoken_lines),
+                            current_watches=list(self._active_watch_items),
+                            memory=self.memory,
+                            step=step,
+                        )
+                        self._active_watch_items = (
+                            list(cleanup.remaining_active_watches) if cleanup.should_keep_watching else []
+                        )
+                        await self._emit(
+                            "reflection.state_cleanup",
+                            step=step,
+                            resolved_items=cleanup.resolved_items,
+                            remaining_active_watches=list(self._active_watch_items),
+                            should_keep_watching=cleanup.should_keep_watching,
+                            elapsed_ms=round(cleanup.elapsed_ms, 1),
+                        )
                     needs_reflect = False
 
                 if not needs_reflect:

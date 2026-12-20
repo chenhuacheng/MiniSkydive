@@ -28,7 +28,41 @@ cp "$ROOT/windows/install_windows.bat" "$PKG/windows/install_windows.bat"
 cp "$ROOT/windows/start_windows.bat" "$PKG/windows/start_windows.bat"
 cp "$ROOT/windows/build_exe.bat" "$PKG/build_exe.bat"
 
-# Bundle Silero VAD ONNX (~1.8 MB) + multi-size Windows .ico icon
+# Bundle Silero VAD ONNX (~1.8 MB) + SenseVoice-Small int8 (~228 MB, zero runtime download/hang!) + multi-size .ico
+CACHE_DIR="${SKYDIVE_BUILD_CACHE:-$HOME/.cache/miniskydive-build}"
+mkdir -p "$CACHE_DIR" "$PKG/models/sensevoice"
+
+SENSEVOICE_CACHE="$HOME/Library/Application Support/Skydive-Agent/models/sensevoice"
+BUILD_SV_CACHE="$CACHE_DIR/sensevoice"
+if [ "${SKYDIVE_BUNDLE_SENSEVOICE:-1}" = "1" ]; then
+  mkdir -p "$BUILD_SV_CACHE"
+  for fname in tokens.txt model.int8.onnx; do
+    if [ -s "$SENSEVOICE_CACHE/$fname" ]; then
+      cp "$SENSEVOICE_CACHE/$fname" "$PKG/models/sensevoice/$fname"
+    elif [ -s "$BUILD_SV_CACHE/$fname" ]; then
+      cp "$BUILD_SV_CACHE/$fname" "$PKG/models/sensevoice/$fname"
+    else
+      echo "==> Fetching SenseVoice-Small ($fname) into build cache..."
+      curl -fL --retry 3 -o "$BUILD_SV_CACHE/$fname.part" \
+        "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/$fname"
+      mv "$BUILD_SV_CACHE/$fname.part" "$BUILD_SV_CACHE/$fname"
+      cp "$BUILD_SV_CACHE/$fname" "$PKG/models/sensevoice/$fname"
+    fi
+  done
+fi
+
+# Pre-bundle standalone Windows x64 `uv.exe` so Windows setup never hangs trying to reach github.com!
+CACHED_UV_ZIP="$CACHE_DIR/uv-x86_64-pc-windows-msvc.zip"
+if [ ! -s "$CACHED_UV_ZIP" ]; then
+  echo "==> Caching standalone Windows uv.exe into $CACHED_UV_ZIP ..."
+  /usr/bin/curl -fL --retry 3 -x "${https_proxy:-http://127.0.0.1:7890}" \
+    -o "$CACHED_UV_ZIP.part" "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip" \
+    || /usr/bin/curl -fL --retry 3 -o "$CACHED_UV_ZIP.part" \
+    "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"
+  mv "$CACHED_UV_ZIP.part" "$CACHED_UV_ZIP"
+fi
+unzip -qo "$CACHED_UV_ZIP" -d "$PKG/runtime"
+
 if [ -x "$ROOT/.venv/bin/python" ]; then
   SILERO_ONNX="$("$ROOT/.venv/bin/python" -c 'from skydive_agent.audio.vad import _locate_silero_onnx; print(_locate_silero_onnx())' 2>/dev/null || true)"
   if [ -n "$SILERO_ONNX" ] && [ -f "$SILERO_ONNX" ]; then
@@ -91,26 +125,32 @@ foreach ($cand in @("py -3.12", "py -3.11", "python")) {
 if ($SysPy -and !(Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Host "[..] Using system Python ($SysPy) to create isolated environment..."
     Invoke-Expression "$SysPy -m venv `"$Root\.venv`""
-    & $VenvPy -m pip install --upgrade pip
-    & $VenvPy -m pip install -e $Root mss
+    & $VenvPy -m pip install --timeout 15 --index-url "https://pypi.tuna.tsinghua.edu.cn/simple" --upgrade pip
+    & $VenvPy -m pip install --timeout 20 --index-url "https://pypi.tuna.tsinghua.edu.cn/simple" -e $Root mss
     if ($LASTEXITCODE -ne 0) {
-        & $VenvPy -m pip install --index-url "https://pypi.tuna.tsinghua.edu.cn/simple" -e $Root mss
+        & $VenvPy -m pip install --timeout 25 -e $Root mss
     }
 } else {
+    $env:UV_HTTP_TIMEOUT = "25"
+    $env:UV_DEFAULT_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
     $FoundUv = Get-ChildItem -Path (Join-Path $Root "runtime") -Recurse -Filter "uv.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
     if (!(Get-Command uv -ErrorAction SilentlyContinue) -and !$FoundUv) {
         Write-Host "[..] Downloading standalone uv Python manager..."
         $UvZip = Join-Path $env:TEMP "miniskydive-uv.zip"
-        Invoke-WebRequest -Uri "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip" -OutFile $UvZip
+        Invoke-WebRequest -TimeoutSec 20 -Uri "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip" -OutFile $UvZip
         Expand-Archive -Path $UvZip -DestinationPath (Join-Path $Root "runtime") -Force
         $FoundUv = Get-ChildItem -Path (Join-Path $Root "runtime") -Recurse -Filter "uv.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
     }
-    $UvCmd = if (Get-Command uv -ErrorAction SilentlyContinue) { "uv" } else { $FoundUv.FullName }
+    $UvCmd = if ($FoundUv) { $FoundUv.FullName } else { "uv" }
 
     & $UvCmd venv --python 3.12 (Join-Path $Root ".venv")
-    & $UvCmd pip install --python $VenvPy -e $Root mss
     if ($LASTEXITCODE -ne 0) {
-        & $UvCmd pip install --python $VenvPy --index-url "https://pypi.tuna.tsinghua.edu.cn/simple" -e $Root mss
+        $env:UV_PYTHON_INSTALL_MIRROR = "https://gh-proxy.com/https://github.com/astral-sh/python-build-standalone/releases/download"
+        & $UvCmd venv --python 3.12 (Join-Path $Root ".venv")
+    }
+    & $UvCmd pip install --python $VenvPy --index-url "https://pypi.tuna.tsinghua.edu.cn/simple" -e $Root mss
+    if ($LASTEXITCODE -ne 0) {
+        & $UvCmd pip install --python $VenvPy -e $Root mss
     }
 }
 
@@ -243,6 +283,10 @@ if command -v go >/dev/null 2>&1; then
   test -f "$VERIFY_DIR/windows/miniskydive_win.py"
   test -f "$VERIFY_DIR/assets/MiniSkydive.ico"
   test -f "$VERIFY_DIR/models/silero_vad.onnx"
+  if [ "${SKYDIVE_BUNDLE_SENSEVOICE:-1}" = "1" ]; then
+    test -s "$VERIFY_DIR/models/sensevoice/model.int8.onnx"
+    test -s "$VERIFY_DIR/models/sensevoice/tokens.txt"
+  fi
   rm -f "$PAYLOAD_EMBED"
 
   EXE_SIZE="$(du -h "$EXE_PATH" | awk '{print $1}')"

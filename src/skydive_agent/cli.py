@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import io
 import json
+import sys
 import uvicorn
 from PIL import Image, ImageDraw
 
@@ -31,6 +32,12 @@ def _make_synthetic_screen(label: str = "Desktop Ready") -> bytes:
 
 
 def main(argv: list[str] | None = None) -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(prog="skydive-agent", description="Skydive-Agent 7x24 local streaming agent")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

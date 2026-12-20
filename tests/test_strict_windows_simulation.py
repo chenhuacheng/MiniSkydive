@@ -534,6 +534,7 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
 
         sessions = list(app.state.sessions._app_sessions.values())
         assert sessions and sessions[0].latest_app_frame is not None
+        assert sessions[0].live_on is True, "Windows client must auto-send live.start on connect so voice works immediately"
         assert "fresh_frame" in sessions[0].client_capabilities
 
         # 2. Submit task through the Windows Floating Bar entry widget!
@@ -588,3 +589,122 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
         win_client.stop_flag.set()
         server.should_exit = True
         srv_thread.join(timeout=3.0)
+
+
+def test_windows_settings_persistence_ime_sanitize_and_diff_mask(tmp_path: Path, monkeypatch: Any) -> None:
+    import importlib.util
+    import numpy as np
+
+    win_ui_path = Path(__file__).resolve().parents[1] / "windows" / "miniskydive_win.py"
+    spec = importlib.util.spec_from_file_location("miniskydive_win_helpers", win_ui_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. IME smart-dash & zero-width sanitization
+    assert mod._clean_ascii_field("my–vision—model\u200b") == "my-vision-model"
+    assert mod._clean_ascii_field("https：//api.example.com／v1") == "https://api.example.com/v1"
+
+    # 2. Settings persistence across restarts
+    fake_settings = tmp_path / "settings.json"
+    monkeypatch.setattr(mod, "_win_settings_path", lambda: fake_settings)
+    mod._save_win_settings({"url": "https://api.example.com/v1", "model": "vlm-1", "token": "sk-test"})
+    loaded = mod._load_saved_win_settings()
+    assert loaded["url"] == "https://api.example.com/v1"
+    assert loaded["model"] == "vlm-1"
+    assert loaded["token"] == "sk-test"
+
+    # 3. Taskbar & Floating Bar diff masking prevents self-triggering watch loops
+    base = np.full((36, 64), 100, dtype=np.int16)
+    only_bar_changed = base.copy()
+    only_bar_changed[29:, 15:50] = 240  # floating bar + taskbar region
+    assert mod._compute_masked_screen_diff(base, only_bar_changed) == 0.0
+
+    content_changed = base.copy()
+    content_changed[4:16, 10:35] = 220  # real desktop app window change
+    assert mod._compute_masked_screen_diff(base, content_changed) > 0.10
+
+
+def test_ascii_token_position42_sanitization_and_windows_hidpi_layout(monkeypatch: Any) -> None:
+    from skydive_agent.config import LLMConfig, sanitize_api_token
+    from skydive_agent.llm.client import UnifiedDualModeLLM
+
+    # 1. Exact reproduction of `'ascii' codec can't encode character '\xdf' in position 42`:
+    #    "Bearer " (7 chars) + "sk-" + 32 hex chars (35 chars) => index 42 is trailing '\xdf' ('ß' from Option+S)!
+    dirty_key = "sk-" + ("a" * 32) + "\xdf\xa0"
+    assert sanitize_api_token(dirty_key) == "sk-" + ("a" * 32)
+    assert miniskydive_win._clean_ascii_field(dirty_key) == "sk-" + ("a" * 32)
+
+    cfg = LLMConfig(base_url="https://api.example.com/v1\xdf", model="vlm-fast\xdf", api_key_value=dirty_key)
+    client = UnifiedDualModeLLM(cfg, session_id="sess_1\xdf")
+    hdrs = client._headers()
+    for k, v in hdrs.items():
+        k.encode("ascii")
+        v.encode("ascii")
+    assert hdrs["Authorization"] == "Bearer sk-" + ("a" * 32)
+    assert client._endpoint() == "https://api.example.com/v1/chat/completions"
+    asyncio.run(client.aclose())
+
+    # 2. High-DPI (175% = 168 DPI on 2560x1600 laptop) Floating Bar & Settings Dialog unclipped layout + button order
+    monkeypatch.setattr(miniskydive_win, "get_windows_primary_bounds", lambda: (0, 0, 2560, 1600))
+    right_packed_order: list[str] = []
+    geometries: dict[str, str] = {}
+
+    class HiDpiTk(_RecordingTk):
+        def __init__(self) -> None:
+            super().__init__()
+            orig_tk = self.Tk
+            orig_top = self.Toplevel
+            orig_frame = self.Frame
+            orig_btn = self.Button
+
+            class Root(orig_tk):  # type: ignore[valid-type,misc]
+                def winfo_fpixels(self, _spec: str) -> float:
+                    return 168.0  # 175% Windows scaling
+
+                def geometry(self, g: str) -> None:
+                    geometries["bar"] = g
+
+            class BarFrame(orig_frame):  # type: ignore[valid-type,misc]
+                def winfo_reqwidth(self) -> int:
+                    return 620
+
+                def winfo_reqheight(self) -> int:
+                    return 74
+
+            class Dlg(orig_top):  # type: ignore[valid-type,misc]
+                def winfo_reqwidth(self) -> int:
+                    return 860
+
+                def winfo_reqheight(self) -> int:
+                    return 690
+
+                def geometry(self, g: str) -> None:
+                    geometries["dlg"] = g
+
+            class Btn(orig_btn):  # type: ignore[valid-type,misc]
+                def pack(self, **kw: Any) -> None:
+                    super().pack(**kw)
+                    if kw.get("side") == "right" and "text" in self.kw:
+                        right_packed_order.append(str(self.kw["text"]))
+
+            self.Tk = Root
+            self.Frame = BarFrame
+            self.Toplevel = Dlg
+            self.Button = Btn
+
+    hidpi_tk = HiDpiTk()
+    wc = miniskydive_win.MiniSkydiveWindowsClient("ws://127.0.0.1:8790/v1/session", tk_module=hidpi_tk)
+    assert wc.dpi_scale == 1.75
+    # Outside-in right-pack order MUST put '✕' at far right, then '⚙', then '🎙 Mic ON'
+    assert right_packed_order[:3] == ["✕", "⚙", "🎙 Mic ON"]
+
+    bar_wh = geometries["bar"].split("+")[0]
+    bar_w, bar_h = (int(x) for x in bar_wh.split("x"))
+    assert bar_w >= 1100 and bar_h >= 82, f"High-DPI floating bar still clipped: {geometries['bar']}"
+
+    wc._open_settings_dialog()
+    dlg_wh = geometries["dlg"].split("+")[0]
+    dlg_w, dlg_h = (int(x) for x in dlg_wh.split("x"))
+    assert dlg_w >= 880 and dlg_h >= 710, f"High-DPI settings dialog still clipped at 500x430: {geometries['dlg']}"
+

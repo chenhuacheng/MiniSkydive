@@ -90,7 +90,10 @@ func ExtractZipSafely(zipBytes []byte, destDir string, stripPrefix string) (int,
 
 // WaitForHealth polls healthURL until HTTP 200 is returned or timeout expires.
 func WaitForHealth(healthURL string, timeout time.Duration, interval time.Duration) bool {
-	client := &http.Client{Timeout: 900 * time.Millisecond}
+	client := &http.Client{
+		Timeout:   900 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+	}
 	deadline := time.Now().Add(timeout)
 	for {
 		resp, err := client.Get(healthURL)
@@ -123,11 +126,35 @@ func BuildBrainArgs(rootDir string, target string, port int) []string {
 }
 
 // BuildClientArgs constructs the CLI arguments for `windows/miniskydive_win.py`.
-func BuildClientArgs(rootDir string, port int) []string {
-	return []string{
+func BuildClientArgs(rootDir string, port int, ownsBackend bool) []string {
+	args := []string{
 		filepath.Join(rootDir, "windows", "miniskydive_win.py"),
 		"--url", fmt.Sprintf("ws://127.0.0.1:%d/v1/session", port),
 	}
+	if ownsBackend {
+		args = append(args, "--owns-backend")
+	}
+	return args
+}
+
+// ReadLogTail returns up to the last maxBytes of a log file aligned to a clean line boundary.
+func ReadLogTail(logPath string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = 600
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > maxBytes {
+		sub := trimmed[len(trimmed)-maxBytes:]
+		if idx := bytes.IndexByte(sub, '\n'); idx >= 0 && idx+1 < len(sub) {
+			sub = sub[idx+1:]
+		}
+		trimmed = sub
+	}
+	return strings.TrimSpace(string(trimmed))
 }
 
 // ResolveInstallDir chooses `%LOCALAPPDATA%\Programs\MiniSkydive` on Windows.
@@ -175,18 +202,40 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 		target = "android"
 	}
 	healthURL := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+	pyEnv := append(os.Environ(), "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8", "PYTHONUNBUFFERED=1")
+	brainLogPath := filepath.Join(logDir, "brain.log")
+	ownsBackend := false
 	if !WaitForHealth(healthURL, 500*time.Millisecond, 100*time.Millisecond) {
 		brainCmd := exec.Command(pythonBin, BuildBrainArgs(rootDir, target, port)...)
 		brainCmd.Dir = rootDir
-		if lf, err := os.OpenFile(filepath.Join(logDir, "brain.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+		brainCmd.Env = pyEnv
+		var lf *os.File
+		if f, err := os.OpenFile(brainLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+			lf = f
 			brainCmd.Stdout = lf
 			brainCmd.Stderr = lf
 		}
 		ConfigureBackgroundProcess(brainCmd)
 		if err := brainCmd.Start(); err != nil {
+			if lf != nil {
+				_ = lf.Close()
+			}
 			return fmt.Errorf("failed to start MiniSkydive brain: %w", err)
 		}
-		WaitForHealth(healthURL, 25*time.Second, 250*time.Millisecond)
+		if lf != nil {
+			_ = lf.Close()
+		}
+		if !WaitForHealth(healthURL, 30*time.Second, 250*time.Millisecond) {
+			if brainCmd.Process != nil {
+				_ = brainCmd.Process.Kill()
+			}
+			tail := ReadLogTail(brainLogPath, 600)
+			if tail != "" {
+				return fmt.Errorf("MiniSkydive local runtime did not become ready on 127.0.0.1:%d within 30s.\n\nRecent brain.log:\n%s", port, tail)
+			}
+			return fmt.Errorf("MiniSkydive local runtime did not become ready on 127.0.0.1:%d within 30s (check %s)", port, brainLogPath)
+		}
+		ownsBackend = true
 	}
 
 	if phoneMode {
@@ -195,14 +244,21 @@ func LaunchApp(rootDir string, phoneMode bool, port int) error {
 		_ = openCmd.Start()
 	}
 
-	clientCmd := exec.Command(pythonBin, BuildClientArgs(rootDir, port)...)
+	clientCmd := exec.Command(pythonBin, BuildClientArgs(rootDir, port, ownsBackend && !phoneMode)...)
 	clientCmd.Dir = rootDir
-	if cf, err := os.OpenFile(filepath.Join(logDir, "client.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+	clientCmd.Env = pyEnv
+	var cf *os.File
+	if f, err := os.OpenFile(filepath.Join(logDir, "client.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+		cf = f
 		clientCmd.Stdout = cf
 		clientCmd.Stderr = cf
 	}
 	ConfigureBackgroundProcess(clientCmd)
-	return clientCmd.Start()
+	err := clientCmd.Start()
+	if cf != nil {
+		_ = cf.Close()
+	}
+	return err
 }
 
 func fileExists(p string) bool {

@@ -392,6 +392,33 @@ class SharedKVCacheMemory32K:
             out.append(self._format_message(turn.role, turn.text, turn.all_frames()))
         return out
 
+    def messages_with_ephemeral_user(
+        self,
+        text: str,
+        *,
+        frame: ScreenFrame | None = None,
+        extra_frames: list[ScreenFrame] | None = None,
+        ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build OpenAI messages with a trailing ephemeral user probe WITHOUT mutating rolling memory.
+
+        Used for silent screen-watch (`proactive_watch`) and speculative `early_partial` probes so
+        that `noop` polls never bloat the context window, never evict earlier instructions, and
+        keep the committed KV-cache prefix 100% intact for subsequent calls.
+        """
+        out = self.messages()
+        if self._turns and self._turns[-1].role == "user":
+            out.append({"role": "assistant", "content": "(interrupted before reply)"})
+        stamp = format_ts(ts)
+        stamped = text if text.startswith("[") else f"[{stamp}] {text}"
+        frames: list[ScreenFrame] = []
+        if frame is not None:
+            frames.append(frame)
+        if extra_frames:
+            frames.extend(extra_frames)
+        out.append(self._format_message("user", stamped, frames))
+        return out
+
     @staticmethod
     def _format_message(role: str, text: str, frames: list[ScreenFrame] | ScreenFrame | None) -> dict[str, Any]:
         if frames is None:

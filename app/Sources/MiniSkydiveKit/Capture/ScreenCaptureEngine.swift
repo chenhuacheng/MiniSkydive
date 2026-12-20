@@ -154,6 +154,8 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
 
     public private(set) var latestFrameSize: CGSize = .zero
     public private(set) var activeDisplayId: CGDirectDisplayID = CGMainDisplayID()
+    public private(set) var isCapturing: Bool = false
+    public private(set) var permissionDenied: Bool = false
 
     private let sampleQueue = DispatchQueue(label: "ai.miniskydive.capture", qos: .userInitiated)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -192,14 +194,34 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
         }
     }
 
+    public static func preferredActiveDisplayID() -> CGDirectDisplayID {
+        let screens = NSScreen.screens
+        if !screens.isEmpty {
+            let mouse = NSEvent.mouseLocation
+            if let underMouse = screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }),
+               let num = (underMouse.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
+                return CGDirectDisplayID(num)
+            }
+            if let mainScreen = NSScreen.main,
+               let num = (mainScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
+                return CGDirectDisplayID(num)
+            }
+        }
+        return CGMainDisplayID()
+    }
+
     public func start(includeOwnWindows: Bool = false) async {
         self.includeOwnWindows = includeOwnWindows
         await stop()
 
+        let preferredId = await MainActor.run { Self.preferredActiveDisplayID() }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let mainId = CGMainDisplayID()
-            guard let display = content.displays.first(where: { $0.displayID == mainId }) ?? content.displays.first else {
+            guard let display = content.displays.first(where: { $0.displayID == preferredId })
+                ?? content.displays.first(where: { $0.displayID == mainId })
+                ?? content.displays.first else {
+                isCapturing = false
                 onError?("No active display available for capture")
                 return
             }
@@ -233,12 +255,20 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             self.stream = scStream
             self.currentFilter = filter
             self.currentConfiguration = cfg
+            self.isCapturing = true
+            self.permissionDenied = false
         } catch {
+            self.isCapturing = false
+            let nsErr = error as NSError
+            if nsErr.code == -3801 || !CGPreflightScreenCaptureAccess() {
+                self.permissionDenied = true
+            }
             onError?("Screen capture start failed: \(error.localizedDescription)")
         }
     }
 
     public func stop() async {
+        isCapturing = false
         guard let existing = stream else { return }
         stream = nil
         currentFilter = nil
@@ -259,6 +289,10 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
     /// static), which can leave post-action verification with a stale pre-action frame. This pull path
     /// always captures the current display so the runtime can confirm an action's real visual result.
     public func captureFreshFrame() async -> (Data, CapturedFrameMeta)? {
+        let preferredId = await MainActor.run { Self.preferredActiveDisplayID() }
+        if !isCapturing || preferredId != activeDisplayId {
+            await start(includeOwnWindows: includeOwnWindows)
+        }
         guard let filter = currentFilter, let cfg = currentConfiguration else { return nil }
         let image: CGImage
         do {

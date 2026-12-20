@@ -86,8 +86,32 @@ func TestBuildBrainAndClientArgs(t *testing.T) {
 	if len(bArgs) != 12 || bArgs[6] != "android" || bArgs[11] != "8790" {
 		t.Fatalf("unexpected brain args: %#v", bArgs)
 	}
-	cArgs := BuildClientArgs(`C:\MiniSkydive`, 8790)
-	if len(cArgs) != 3 || cArgs[2] != "ws://127.0.0.1:8790/v1/session" {
-		t.Fatalf("unexpected client args: %#v", cArgs)
+	cArgsShared := BuildClientArgs(`C:\MiniSkydive`, 8790, false)
+	if len(cArgsShared) != 3 || cArgsShared[2] != "ws://127.0.0.1:8790/v1/session" {
+		t.Fatalf("unexpected shared client args: %#v", cArgsShared)
+	}
+	cArgsOwned := BuildClientArgs(`C:\MiniSkydive`, 8790, true)
+	if len(cArgsOwned) != 4 || cArgsOwned[3] != "--owns-backend" {
+		t.Fatalf("unexpected owned client args: %#v", cArgsOwned)
+	}
+}
+
+func TestWaitForHealthTimeoutReturnsFalseAndReadLogTail(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	if WaitForHealth(srv.URL+"/health", 80*time.Millisecond, 20*time.Millisecond) {
+		t.Fatal("expected WaitForHealth to return false when health stays 503")
+	}
+
+	logPath := filepath.Join(t.TempDir(), "brain.log")
+	if err := os.WriteFile(logPath, []byte("header\nImportError: boom\n"), 0o644); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+	tail := ReadLogTail(logPath, 20)
+	if tail != "ImportError: boom" {
+		t.Fatalf("unexpected log tail: %q", tail)
 	}
 }

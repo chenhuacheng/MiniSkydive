@@ -99,7 +99,9 @@ def test_proactive_watch_noop_skips_reflector_and_preserves_100_percent_prefix_f
             time.sleep(0.08)
             assert [k for k, _ in calls] == ["fast"]  # Slow reflector was NOT called for `noop`!
 
-            # 3. User now asks a question -> 100% KV-cache prefix hit including the watched screen!
+            # 3. User now asks a question -> silent watch(noop) did NOT pollute rolling memory (Design 3),
+            #    while the committed KV-cache prefix stays 100% byte-for-byte intact!
+            assert rt.memory.stats()["kept_turns"] == 0
             ws.send_json({"type": "input.text.append", "id": "t1", "ts": 0.5, "data": {"text": "What error did I just see?"}})
             said = []
             for _ in range(25):
@@ -120,8 +122,9 @@ def test_proactive_watch_noop_skips_reflector_and_preserves_100_percent_prefix_f
             assert said == ["I saw the error in your previous screen."]
             # Smart mode: pure `say` + `done` completes in fast mode without slow thinking!
             assert [k for k, _ in calls] == ["fast", "fast"]
-            # Byte-for-byte prefix preservation from watch(noop) -> user fast!
-            assert calls[1][1][: len(calls[0][1])] == calls[0][1]
+            # Committed KV prefix before ephemeral watch(noop) is 100% preserved & zero noop bloat!
+            assert calls[1][1][0] == calls[0][1][0]
+            assert len(calls[1][1]) == 2
 
 
 def test_proactive_watch_action_escalates_to_reflector_and_respects_cooldown_and_voice_bargein(tmp_path):
@@ -193,10 +196,12 @@ def test_proactive_watch_action_escalates_to_reflector_and_respects_cooldown_and
         res3 = await rt.submit_text("actually open terminal", wait=True)
         assert res3["status"] == "completed"
 
-        # calls: watch1_fast -> watch2_fast(interrupted) -> user_fast (say+done, smart mode skips slow thinking!)
+        # calls: watch1_fast(committed) -> watch2_fast(ephemeral interrupted, dropped cleanly) -> user_fast
         assert [k for k, _ in calls] == ["fast", "fast", "fast"]
-        for i in range(1, len(calls)):
-            assert calls[i][1][: len(calls[i - 1][1])] == calls[i - 1][1]
+        # Both watch2 and user_fast share 100% of the committed prefix from watch1 (`[sys, watch1_user, watch1_reply]`)
+        assert calls[1][1][: len(calls[0][1])] == calls[0][1]
+        assert calls[2][1][: len(calls[0][1])] == calls[0][1]
+        assert calls[2][1][:-1] == calls[1][1][:-1]
         await rt.aclose()
 
     asyncio.run(_run())

@@ -5,7 +5,7 @@
   <p>
     <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest"><img src="https://img.shields.io/badge/macOS-14%2B%20(.dmg)-0ea5e9?style=flat-square&logo=apple&logoColor=white" alt="macOS App (.dmg)" /></a>
     <a href="docs/windows.zh-CN.md"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64%20(.exe)-0078d4?style=flat-square&logo=windows11&logoColor=white" alt="Windows App (.exe)" /></a>
-    <a href="docs/phone.zh-CN.md"><img src="https://img.shields.io/badge/Phone-Android%20ADB-65a30d?style=flat-square&logo=android&logoColor=white" alt="Android Phone" /></a>
+    <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Android.apk"><img src="https://img.shields.io/badge/Phone-Android%20(.apk%20%2F%20ADB)-65a30d?style=flat-square&logo=android&logoColor=white" alt="Android Phone" /></a>
     <br />
     <a href="plugin/skydive-computer-use"><img src="https://img.shields.io/badge/Plugin%20%26%20Skill-MCP%20%2F%20SKILL.md-7c3aed?style=flat-square" alt="MCP Plugin & Skill" /></a>
     <a href="#开放模型配置url--model--token"><img src="https://img.shields.io/badge/API-OpenAI--Compatible-334155?style=flat-square" alt="OpenAI-Compatible API" /></a>
@@ -22,9 +22,13 @@
   [<a href="https://miniskydive.github.io">🌐 项目主页</a>] &nbsp;|&nbsp; [<a href="https://youtu.be/d3icdHYXgNI">📽️ 演示视频（中文）</a>] &nbsp;|&nbsp; [<a href="https://youtu.be/8TUHeB0NAtU">📽️ Demo Video (English)</a>]
 </p>
 <p align="center">
+  
+https://github.com/user-attachments/assets/1f8a1316-9ca6-4552-9b19-08eb231611d2
 
-https://github.com/user-attachments/assets/19e9d738-2c3b-4779-b8a5-374a15b0f628
+</p>
 
+<p align="center">
+  <b>🔊 请开启声音，以享受完整体验!</b>
 </p>
 
 <br />
@@ -98,8 +102,8 @@ curl -X POST http://127.0.0.1:8790/v1/config \
     <td align="center" width="25%">
       <img src="assets/platforms/android.svg" width="38" height="38" alt="Phone" /><br />
       <strong>Phone</strong><br />
-      <sub>✓ Android 实时控屏</sub><br />
-      <a href="docs/phone.zh-CN.md">Android 手机指南</a>
+      <sub>✓ 手机安装包与 ADB</sub><br />
+      <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Android.apk">Android (.apk)</a> · <a href="docs/phone.zh-CN.md">指南</a>
     </td>
     <td align="center" width="25%">
       <img src="assets/platforms/plugin.svg" width="38" height="38" alt="Skill & Plugin" /><br />
@@ -133,7 +137,7 @@ cp .env.example .env.local
 ./start_app.sh
 ```
 
-> 首次启动请在 **系统设置 → 隐私与安全性** 中授予 `MiniSkydive` 的 **麦克风**、**辅助功能** 和 **屏幕录制** 权限。（如通过 `.dmg` 首次打开遇到系统未签名提示，右键点击 App 选择 **打开** 即可。）
+> 首次启动请在 **系统设置 → 隐私与安全性** 中授予 `MiniSkydive` 的 **麦克风**、**辅助功能** 和 **屏幕录制** 权限。（通过 `.dmg` 安装请先拖入 **应用程序**；如首次打开遇到 macOS 未公证安全提示，前往 **系统设置 → 隐私与安全性** 底部点击 **「仍要打开」**，或终端执行 `xattr -cr /Applications/MiniSkydive.app` 即可。）
 
 <br />
 
@@ -155,10 +159,11 @@ cp .env.example .env.local
 
 ## 交流群
 
-微信扫描下方二维码，加入 MiniSkydive 交流群（二维码 2026 年 12 月 25 日前有效）。
+微信扫描群二维码即可加入 MiniSkydive 交流群（2026 年 12 月 25 日前有效）。如果无法进群，请添加「MiniSkydive群助手」为好友，小助手会拉你进群。
 
 <p>
   <a href="assets/wechat-group.jpg"><img src="assets/wechat-group.jpg" width="320" alt="MiniSkydive 交流群微信二维码" /></a>
+  <a href="assets/wechat-assistant.png"><img src="assets/wechat-assistant.png" width="320" alt="MiniSkydive 群助手微信二维码" /></a>
 </p>
 
 <br />

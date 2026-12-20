@@ -109,14 +109,32 @@ def resolve_app_name(raw_name: str) -> str:
     return APP_ALIASES.get(cleaned.lower(), APP_ALIASES.get(cleaned, cleaned))
 
 
+def _active_macos_display_id(explicit_display_id: int | None = None) -> int:
+    """Return the display ID containing the current mouse cursor (multi-monitor aware), falling back to CGMainDisplayID."""
+    import Quartz
+
+    if explicit_display_id and explicit_display_id > 0:
+        return int(explicit_display_id)
+    try:
+        ev = Quartz.CGEventCreate(None)
+        if ev is not None:
+            pt = Quartz.CGEventGetLocation(ev)
+            err, displays, count = Quartz.CGGetDisplaysWithPoint(pt, 4, None, None)
+            if err == 0 and count and displays:
+                return int(displays[0])
+    except Exception:
+        pass
+    return int(Quartz.CGMainDisplayID())
+
+
 def get_macos_logical_bounds() -> tuple[float, float, float, float]:
-    """Return `(origin_x, origin_y, logical_width, logical_height)` for the main display."""
+    """Return `(origin_x, origin_y, logical_width, logical_height)` for the active cursor display."""
     if sys.platform != "darwin":
         return (0.0, 0.0, 1280.0, 720.0)
     try:
         import Quartz
 
-        b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+        b = Quartz.CGDisplayBounds(_active_macos_display_id())
         return (float(b.origin.x), float(b.origin.y), float(b.size.width), float(b.size.height))
     except Exception:
         return (0.0, 0.0, 1440.0, 900.0)
@@ -633,11 +651,11 @@ def _catmull_rom_smooth(pts: list[tuple[float, float]]) -> list[tuple[float, flo
     return out
 
 
-def _capture_via_quartz(*, max_edge: int, jpeg_quality: int, seq: int) -> ScreenFrame | None:
+def _capture_via_quartz(*, max_edge: int, jpeg_quality: int, seq: int, display_id: int | None = None) -> ScreenFrame | None:
     try:
         import Quartz
 
-        did = Quartz.CGMainDisplayID()
+        did = _active_macos_display_id(display_id)
         cg_img = Quartz.CGDisplayCreateImage(did)
         if cg_img is None:
             return None

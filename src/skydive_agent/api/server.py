@@ -14,7 +14,9 @@ import asyncio
 import base64
 import copy
 import json
+import os
 import re
+import signal
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -27,12 +29,18 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ..actions.android_executor import list_android_devices
 from ..actions.executor import check_platform_permissions, normalize_device_target
 from ..agent.runtime import SkyDiveRuntime
-from ..config import AppConfig
+from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
 from .console_ui import CONSOLE_HTML
 from .skydive_session import SkydiveAppSession
 
 _SAFE_SID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff]")
+
+
+def _clean_ascii_field(raw: str) -> str:
+    return sanitize_ascii_field(raw)
 
 
 def _sanitize_session_id(raw: str | None) -> str | None:
@@ -146,6 +154,11 @@ def _extract_session_id(conn: Request | WebSocket, body: dict[str, Any] | None =
     return None
 
 
+def _is_loopback_request(req: Request) -> bool:
+    host = (req.client.host if req.client else "") or ""
+    return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient")
+
+
 def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None = None) -> Starlette:
     rt = runtime or SkyDiveRuntime(cfg)
     sessions = SessionManager(rt)
@@ -237,16 +250,16 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         for r in all_rts:
             if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():
                 r.cfg.llm.dialect = llm_in["dialect"].strip()
-            if isinstance(llm_in.get("base_url"), str) and llm_in["base_url"].strip():
-                r.cfg.llm.base_url = llm_in["base_url"].strip().rstrip("/")
+            if isinstance(llm_in.get("base_url"), str) and _clean_ascii_field(llm_in["base_url"]):
+                r.cfg.llm.base_url = _clean_ascii_field(llm_in["base_url"]).rstrip("/")
                 if hasattr(r.llm, "_dedup_checked"):
                     r.llm._dedup_checked = False  # type: ignore[attr-defined]
                     r.llm._dedup_enabled = False  # type: ignore[attr-defined]
                     r.llm._uploaded_img_keys.clear()  # type: ignore[attr-defined]
-            if isinstance(llm_in.get("model"), str) and llm_in["model"].strip():
-                r.cfg.llm.model = llm_in["model"].strip()
+            if isinstance(llm_in.get("model"), str) and _clean_ascii_field(llm_in["model"]):
+                r.cfg.llm.model = _clean_ascii_field(llm_in["model"])
             if isinstance(llm_in.get("api_key"), str):
-                val = llm_in["api_key"].strip()
+                val = _clean_ascii_field(llm_in["api_key"])
                 r.cfg.llm.api_key_value = val
                 r.cfg.llm.api_key_cleared = val == ""
             if isinstance(asr_in.get("mode"), str) and asr_in["mode"].strip():
@@ -509,11 +522,49 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             im.save(buf, format="JPEG", quality=60)
             return Response(buf.getvalue(), media_type="image/jpeg")
 
+    async def shutdown_server(req: Request) -> JSONResponse:
+        if not _is_loopback_request(req):
+            return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
+        try:
+            body = await req.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        exclude_sid = str(body.get("exclude_session") or "").strip()
+        force = bool(body.get("force", False))
+        other_app = [sid for sid in sessions._app_sessions if sid != exclude_sid]
+        other_api = [sid for sid in sessions._sessions if sid != exclude_sid]
+        if (other_app or other_api) and not force:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "reason": "other_active_sessions",
+                    "active_app_sessions": len(other_app),
+                    "active_api_sessions": len(other_api),
+                },
+                status_code=409,
+            )
+
+        hook = getattr(app.state, "shutdown_hook", None)
+        if callable(hook):
+            hook()
+        else:
+            def _terminate() -> None:
+                try:
+                    signal.raise_signal(signal.SIGINT)
+                except Exception:
+                    os._exit(0)
+
+            asyncio.get_running_loop().call_later(0.08, _terminate)
+        return JSONResponse({"ok": True, "shutting_down": True})
+
     app = Starlette(
         routes=[
             Route("/console", console_page, methods=["GET"]),
             Route("/phone", console_page, methods=["GET"]),
             Route("/health", health, methods=["GET"]),
+            Route("/v1/shutdown", shutdown_server, methods=["POST"]),
             Route("/v1/device", get_device, methods=["GET"]),
             Route("/v1/device", set_device, methods=["POST"]),
             Route("/v1/device/screenshot.jpg", device_screenshot, methods=["GET"]),

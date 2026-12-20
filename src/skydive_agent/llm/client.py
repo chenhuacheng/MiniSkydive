@@ -20,7 +20,7 @@ from typing import Any, AsyncIterator, Protocol
 
 import httpx
 
-from ..config import LLMConfig
+from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 
 
 def _ensure_loopback_no_proxy() -> None:
@@ -174,16 +174,18 @@ class UnifiedDualModeLLM:
         return out_msgs, newly_sent
 
     def _headers(self) -> dict[str, str]:
+        safe_sid = sanitize_ascii_field(self.session_id) or "default"
         headers = {
             "Content-Type": "application/json",
-            "X-SkyDive-Session-Id": self.session_id,
+            "X-SkyDive-Session-Id": safe_sid,
         }
-        if key := self.cfg.api_key():
+        if key := sanitize_api_token(self.cfg.api_key()):
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
     def _endpoint(self) -> str:
-        return f"{self.cfg.base_url.rstrip('/')}/chat/completions"
+        base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
+        return f"{base}/chat/completions"
 
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         template_kwargs: dict[str, Any] = {"enable_thinking": False}

@@ -1,3 +1,4 @@
+import AppKit
 import MiniSkydiveKit
 import SwiftUI
 
@@ -67,7 +68,7 @@ struct SettingsWindowView: View {
                     .font(.system(.body, design: .monospaced))
                 HStack {
                     SecureField(
-                        vm.hasSavedLLMToken ? "Saved in Keychain (paste to replace)" : "Vision LLM API Key (sk-...)",
+                        vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)",
                         text: $vm.llmTokenInput
                     )
                     .font(.system(.body, design: .monospaced))
@@ -77,15 +78,15 @@ struct SettingsWindowView: View {
                 }
             }
 
-            Section("Speech Recognition (ASR)") {
-                Picker("ASR Engine", selection: $vm.asrMode) {
-                    Text("Built-in Local (SenseVoice-Small int8)").tag("local")
-                    Text("Remote OpenAI-Compatible API").tag("http")
+            Section("Speech Recognition") {
+                Picker("Engine", selection: $vm.asrMode) {
+                    Text("Local").tag("local")
+                    Text("Custom API").tag("http")
                 }
                 .pickerStyle(.segmented)
 
                 if vm.asrMode == "local" {
-                    Text("Runs SenseVoice-Small int8 locally on Apple Silicon / CPU (~20 ms partial streaming, zero API key required).")
+                    Text("On-device speech recognition — works offline with no API key required.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
@@ -95,7 +96,7 @@ struct SettingsWindowView: View {
                         .font(.system(.body, design: .monospaced))
                     HStack {
                         SecureField(
-                            vm.hasSavedASRToken ? "Saved in Keychain (paste to replace)" : "Independent ASR API Key",
+                            vm.hasSavedASRToken ? "Saved (enter to replace)" : "API Key",
                             text: $vm.asrTokenInput
                         )
                         .font(.system(.body, design: .monospaced))
@@ -203,9 +204,17 @@ struct SettingsWindowView: View {
             }
 
             Section {
-                Button("Refresh Permission Status") {
-                    vm.refreshPermissions()
+                HStack(spacing: 12) {
+                    Button("Refresh Status") {
+                        vm.refreshPermissions()
+                    }
+                    Button("Relaunch App") {
+                        vm.relaunchApp()
+                    }
                 }
+                Text("Tip: After replacing MiniSkydive with a newer build, if a switch in System Settings already shows ON but isn't recognized, select MiniSkydive, click '−' to remove it, then '+' to re-add it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
