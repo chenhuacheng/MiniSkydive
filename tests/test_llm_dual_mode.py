@@ -83,6 +83,34 @@ def test_sse_stream_and_low_reflection_mock_transport():
     assert ref.usage["prompt_tokens_details"]["cached_tokens"] == 1024
 
 
+def test_fast_action_sends_top_level_reasoning_effort_none_by_default():
+    llm = UnifiedDualModeLLM(LLMConfig(dialect="deepseek", model="hy4-flash"))
+    fast = llm.build_fast_action_payload([{"role": "user", "content": "hi"}])
+    assert fast["reasoning_effort"] == "none"
+    assert fast["chat_template_kwargs"]["enable_thinking"] is False
+    assert fast["stream"] is True
+
+    qwen = UnifiedDualModeLLM(LLMConfig(dialect="qwen4"))
+    assert qwen.build_fast_action_payload([{"role": "user", "content": "hi"}])["reasoning_effort"] == "none"
+
+    disabled = UnifiedDualModeLLM(LLMConfig(dialect="qwen4", fast_reasoning_effort=""))
+    assert "reasoning_effort" not in disabled.build_fast_action_payload([{"role": "user", "content": "hi"}])
+
+    # Slow reflection path keeps its thinking config untouched.
+    ref = llm.build_low_reflect_payload([{"role": "user", "content": "reflect"}])
+    assert ref["chat_template_kwargs"]["enable_thinking"] is True
+    assert ref["chat_template_kwargs"]["reasoning_effort"] == "low"
+    assert ref["reasoning_effort"] == "low"
+
+    # reflect_reasoning_effort="none" reaches the model via top-level field on every dialect.
+    ref_off = UnifiedDualModeLLM(LLMConfig(dialect="deepseek", reflect_reasoning_effort="none")).build_low_reflect_payload(
+        [{"role": "user", "content": "reflect"}]
+    )
+    assert ref_off["reasoning_effort"] == "none"
+    assert ref_off["chat_template_kwargs"]["enable_thinking"] is False
+    assert ref_off["response_format"] == {"type": "json_object"}
+
+
 def test_fast_stream_raises_on_error_after_partial_action():
     def handler(request: httpx.Request):
         if request.method == "GET":

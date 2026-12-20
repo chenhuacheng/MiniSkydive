@@ -24,3 +24,9 @@ runs/
 dist/
 *.zip
 *.dmg
+
+# Local backups & ad-hoc build outputs (never commit local env/token backups)
+.env.local.*
+*.hy4.bak
+backup_hy4/
+build/

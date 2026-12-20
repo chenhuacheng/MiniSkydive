@@ -67,9 +67,23 @@ class UnifiedDualModeLLM:
         self.session_id: str = session_id or f"s_{uuid.uuid4().hex[:16]}"
         _ensure_loopback_no_proxy()
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(
-            timeout=httpx.Timeout(cfg.timeout_s, connect=10.0),
-        )
+        if http_client is not None:
+            self._client = http_client
+        elif cfg.conn_reuse:
+            # Keep idle pooled sockets alive below the provider idle timeout (~60s observed on
+            # both DeepSeek and tokenlink) instead of httpx's default keepalive_expiry=5s.
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(cfg.timeout_s, connect=10.0),
+                limits=httpx.Limits(
+                    max_connections=100,
+                    max_keepalive_connections=20,
+                    keepalive_expiry=cfg.conn_keepalive_expiry_s,
+                ),
+            )
+        else:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(cfg.timeout_s, connect=10.0),
+            )
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
         self._dedup_checked: bool = False
@@ -175,7 +189,7 @@ class UnifiedDualModeLLM:
         template_kwargs: dict[str, Any] = {"enable_thinking": False}
         if self.cfg.dialect.lower() == "deepseek":
             template_kwargs["thinking_mode"] = "chat"
-        return {
+        payload: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
             "stream": True,
@@ -184,10 +198,20 @@ class UnifiedDualModeLLM:
             "temperature": 0.1,
             "chat_template_kwargs": template_kwargs,
         }
+        # Some OpenAI-compatible endpoints (e.g. hy4-flash) ignore chat_template_kwargs.enable_thinking
+        # and keep emitting reasoning tokens; a top-level reasoning_effort="none" skips the thinking
+        # phase regardless of the wire dialect.
+        effort = (self.cfg.fast_reasoning_effort or "").strip()
+        if effort:
+            payload["reasoning_effort"] = effort
+        return payload
 
     def build_low_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        effort = (self.cfg.reflect_reasoning_effort or "").strip()
         template_kwargs: dict[str, Any] = {
-            "enable_thinking": True,
+            # Chat templates that only know `enable_thinking` (e.g. local Holo3 GGUF) honor this
+            # switch; mirror effort="none"/"no_think" so the template's think block is skipped too.
+            "enable_thinking": effort.lower() not in {"none", "no_think"},
             "reasoning_effort": self.cfg.reflect_reasoning_effort,
         }
         payload: dict[str, Any] = {
@@ -201,7 +225,9 @@ class UnifiedDualModeLLM:
         }
         if self.cfg.dialect.lower() == "deepseek":
             template_kwargs["thinking_mode"] = "thinking"
-        else:
+        # Send top-level reasoning_effort on every dialect: endpoints like hy4-flash ignore
+        # chat_template_kwargs effort controls, so "none" only disables CoT when sent top-level.
+        if self.cfg.reflect_reasoning_effort:
             payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
         return payload
 
@@ -239,7 +265,11 @@ class UnifiedDualModeLLM:
                             continue
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
-                            break
+                            if not self.cfg.conn_reuse:
+                                break
+                            # Keep draining to EOF so httpcore releases the chunked response
+                            # cleanly and returns the keep-alive connection to the pool.
+                            continue
                         try:
                             ev = json.loads(data_str)
                         except json.JSONDecodeError:
@@ -264,6 +294,10 @@ class UnifiedDualModeLLM:
                 if not yielded_any and self._activate_fallback(type(exc).__name__):
                     force_keys = None
                     continue
+                if not yielded_any and self.cfg.conn_reuse and attempt == 0:
+                    # Pooled keep-alive socket was closed while idle: drop it and retry once.
+                    force_keys = None
+                    continue
                 raise
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
@@ -278,6 +312,10 @@ class UnifiedDualModeLLM:
                 resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
                 if self._activate_fallback(type(exc).__name__):
+                    force_keys = None
+                    continue
+                if self.cfg.conn_reuse and attempt == 0:
+                    # Pooled keep-alive socket was closed while idle: drop it and retry once.
                     force_keys = None
                     continue
                 raise

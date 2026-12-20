@@ -183,6 +183,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "base_url": rt.cfg.llm.base_url,
                     "model": rt.cfg.llm.model,
                     "has_api_key": bool(rt.cfg.llm.api_key()),
+                    "fast_reasoning_effort": rt.cfg.llm.fast_reasoning_effort,
+                    "reflect_reasoning_effort": rt.cfg.llm.reflect_reasoning_effort,
+                    "conn_reuse": bool(rt.cfg.llm.conn_reuse),
+                    "conn_keepalive_expiry_s": float(rt.cfg.llm.conn_keepalive_expiry_s),
                 },
                 "asr": {
                     "mode": rt.cfg.asr.mode,

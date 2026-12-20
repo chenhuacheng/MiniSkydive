@@ -338,8 +338,18 @@ class MacOSExecutor:
         def _post_mouse(ev_type: int, px: float, py: float, btn: int, click_state: int = 1) -> None:
             ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (px, py), btn)
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
-            if click_state > 1:
-                Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, click_state)
+            # Always stamp ClickState (>=1) on button events.  Synthesized events default to 0,
+            # and some custom-drawn / hybrid controls (e.g. WeCom's sidebar `邮件` tile) silently
+            # drop clicks whose click count is 0.  Freefall sets ClickState=1 on every click too.
+            if ev_type in (
+                Quartz.kCGEventLeftMouseDown,
+                Quartz.kCGEventLeftMouseUp,
+                Quartz.kCGEventRightMouseDown,
+                Quartz.kCGEventRightMouseUp,
+                Quartz.kCGEventOtherMouseDown,
+                Quartz.kCGEventOtherMouseUp,
+            ):
+                Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, max(1, click_state))
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
 
         if verb == "move":

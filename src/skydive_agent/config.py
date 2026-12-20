@@ -38,9 +38,17 @@ class LLMConfig:
     fallback_api_key_value: str = ""
     timeout_s: float = 60.0
     action_max_tokens: int = 768
+    # Top-level reasoning_effort sent on fast action calls. "none" disables CoT on endpoints
+    # (e.g. hy4-flash) that ignore chat_template_kwargs.enable_thinking; "" omits the field.
+    fast_reasoning_effort: str = "none"
     reflect_max_tokens: int = 6144
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
+    # Keep-alive connection reuse for the model API (pool idle expiry below provider timeout,
+    # drain SSE to EOF so connections return to the pool, retry once on a stale pooled socket).
+    # Toggle off (SKYDIVE_LLM_CONN_REUSE=0) to restore the legacy behaviour for A/B.
+    conn_reuse: bool = True
+    conn_keepalive_expiry_s: float = 50.0
 
     def api_key(self) -> str | None:
         if self.api_key_cleared:
@@ -194,6 +202,9 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     if path is not None:
         p = Path(path).expanduser().resolve()
         _load_local_env(p.parent / ".env.local")
+        # Per-machine overrides live outside the signed .app bundle (e.g. coord_space for a local
+        # model), so switching them never requires touching/resigning the bundle.
+        _load_local_env(_default_user_data_dir() / ".env.local")
         with p.open("rb") as fh:
             raw = tomllib.load(fh)
         for sec in ("server", "llm", "context", "vad", "asr", "agent"):
@@ -235,12 +246,20 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.llm.fallback_api_key_value = v
     if v := (os.environ.get("SKYDIVE_ASR_MODE") or os.environ.get("SKYDIVE_DS_ASR_MODE")):
         cfg.asr.mode = v
+    if "SKYDIVE_FAST_REASONING_EFFORT" in os.environ:
+        cfg.llm.fast_reasoning_effort = os.environ["SKYDIVE_FAST_REASONING_EFFORT"].strip()
+    if "SKYDIVE_REFLECT_REASONING_EFFORT" in os.environ:
+        cfg.llm.reflect_reasoning_effort = os.environ["SKYDIVE_REFLECT_REASONING_EFFORT"].strip()
+    if v := os.environ.get("SKYDIVE_LLM_CONN_REUSE"):
+        cfg.llm.conn_reuse = v.strip().lower() not in {"0", "false", "no", "off"}
     if v := os.environ.get("SKYDIVE_LOCAL_ASR_DIR"):
         cfg.asr.local_model_dir = v
     if v := (os.environ.get("SKYDIVE_ASR_URL") or os.environ.get("SKYDIVE_DS_ASR_ENDPOINT")):
         cfg.asr.endpoint = v
     if v := (os.environ.get("SKYDIVE_ASR_MODEL") or os.environ.get("SKYDIVE_DS_ASR_MODEL")):
         cfg.asr.model = v
+    if v := os.environ.get("SKYDIVE_ASR_LANGUAGE"):
+        cfg.asr.language = v.strip()
     if v := (
         os.environ.get("SKYDIVE_ASR_API_KEY")
         or os.environ.get("SKYDIVE_ASR_TOKEN")
@@ -255,4 +274,13 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.agent.adb_serial = v.strip()
     if v := os.environ.get("SKYDIVE_ADB_PATH"):
         cfg.agent.adb_path = v.strip()
+    if v := os.environ.get("SKYDIVE_COORD_SPACE"):
+        cfg.agent.coord_space = v.strip().lower()
+    # Per-machine LLM API key stored outside the signed .app bundle (so switching providers
+    # never requires editing/resigning the bundle). Overrides token from .env.local / App env.
+    key_file = _default_user_data_dir() / "llm_api_key.txt"
+    if key_file.is_file():
+        key = key_file.read_text(encoding="utf-8").strip()
+        if key:
+            cfg.llm.api_key_value = key
     return cfg
