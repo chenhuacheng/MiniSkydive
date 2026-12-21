@@ -335,10 +335,30 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     async def input_text(req: Request) -> JSONResponse:
         body = await req.json()
-        target = sessions.get(_extract_session_id(req, body))
+        sid = _extract_session_id(req, body)
         text = body.get("text")
         if not isinstance(text, str) or not text.strip():
             return JSONResponse({"error": "missing non-empty text"}, status_code=400)
+        # Route to a live App WebSocket session when its session_id is supplied (same path as the
+        # `input.text.append` WS message), so HTTP callers/automation drive the real App session.
+        app_sess = None
+        if sid:
+            app_sess = sessions._app_sessions.get(_sanitize_session_id(sid) or "")
+        if app_sess is not None:
+            rt_app = app_sess.runtime
+            if isinstance(body.get("image_base64"), str) and body["image_base64"]:
+                rt_app.update_frame(
+                    base64.b64decode(body["image_base64"]),
+                    int(body.get("width", 1280)),
+                    int(body.get("height", 720)),
+                    mime_type=str(body.get("mime_type", "image/jpeg")),
+                    label="inline_input",
+                )
+            await app_sess._start_task(text.strip(), source="text")
+            return JSONResponse(
+                {"status": "started", "goal": text.strip(), "source": "text", "session_id": app_sess.session_id}
+            )
+        target = sessions.get(sid)
         wait = bool(body.get("wait", True))
         if isinstance(body.get("image_base64"), str) and body["image_base64"]:
             target.update_frame(
