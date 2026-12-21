@@ -432,7 +432,9 @@ class _SkydiveWireExecutor:
             and verb in ("click", "double_click", "right_click")
             and getattr(self._session.runtime.cfg.agent, "prefer_local_mouse", True)
         ):
-            click_frame = self._session.latest_app_frame or frame
+            # Prefer the frame the model actually saw (may be downscaled, e.g. 1024px), so its pixel
+            # coordinates are normalized against the matching resolution.
+            click_frame = frame if frame is not None else self._session.latest_app_frame
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
             if click_frame and click_frame.width > 0 and click_frame.height > 0 and "x" in cmd.args and "y" in cmd.args:
@@ -1416,7 +1418,7 @@ class SkydiveAppSession:
         if self._consecutive_watch_noops >= 6:
             if ratio >= 0.18 and (now - self._last_bg_archive_at) >= 5.0:
                 self._last_bg_archive_at = now
-                compact = SkyDiveRuntime._downscale_frame(watch_frame, ag.watch_max_edge)
+                compact = SkyDiveRuntime._downscale_frame(watch_frame, ag.watch_max_edge, ag.jpeg_quality)
                 self.runtime._frame_seq += 1
                 archived = ScreenFrame(
                     jpeg_bytes=compact.jpeg_bytes,

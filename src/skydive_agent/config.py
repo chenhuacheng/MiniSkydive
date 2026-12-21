@@ -361,6 +361,16 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             cfg.agent.max_wait_ms = int(v.strip())
         except ValueError:
             pass
+    if v := os.environ.get("SKYDIVE_FRAME_MAX_EDGE"):
+        try:
+            cfg.agent.watch_max_edge = int(v.strip())
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_FRAME_JPEG_QUALITY"):
+        try:
+            cfg.agent.jpeg_quality = int(v.strip())
+        except ValueError:
+            pass
     if v := os.environ.get("SKYDIVE_PREFER_LOCAL_MOUSE"):
         cfg.agent.prefer_local_mouse = v.strip().lower() not in {"0", "false", "no", "off"}
     # Per-machine LLM API key stored outside the signed .app bundle (so switching providers

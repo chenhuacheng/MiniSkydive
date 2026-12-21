@@ -461,6 +461,8 @@ class SkyDiveRuntime:
         if self._frame_provider is not None:
             self._frame_seq += 1
             f = self._frame_provider(self._frame_seq)
+            if f is not None:
+                f = self._downscale_frame(f, self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
             saved = self.history.save_frame(f, label=label)
             self._latest_frame = saved
             self._notify_frame_sync(saved, label)
@@ -483,14 +485,15 @@ class SkyDiveRuntime:
 
     def _store_captured_frame(self, frame: ScreenFrame, label: str) -> ScreenFrame:
         """Sequence, archive, and publish a frame obtained from a pull/fresh capture source."""
+        compact = self._downscale_frame(frame, self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
         self._frame_seq += 1
         sequenced = ScreenFrame(
-            jpeg_bytes=frame.jpeg_bytes,
-            width=frame.width,
-            height=frame.height,
+            jpeg_bytes=compact.jpeg_bytes,
+            width=compact.width,
+            height=compact.height,
             seq=self._frame_seq,
             ts=frame.ts,
-            mime_type=frame.mime_type,
+            mime_type=compact.mime_type,
         )
         saved = self.history.save_frame(sequenced, label=label)
         self._latest_frame = saved
@@ -735,7 +738,7 @@ class SkyDiveRuntime:
 
     def _ingest_live_frame(self, frame: ScreenFrame, *, label: str) -> ScreenFrame:
         """Downscale, deduplicate, sequence, and archive a live stream frame consistently."""
-        compact = self._downscale_frame(frame, self.cfg.agent.watch_max_edge)
+        compact = self._downscale_frame(frame, self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
         if self._latest_frame is not None and compact.jpeg_bytes == self._latest_frame.jpeg_bytes:
             return self._latest_frame
         self._frame_seq += 1
@@ -953,7 +956,7 @@ class SkyDiveRuntime:
         if instant_clear:
             initial_frame = None
         elif proactive_watch and watch_frame is not None:
-            compact = self._downscale_frame(watch_frame, self.cfg.agent.watch_max_edge)
+            compact = self._downscale_frame(watch_frame, self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
             self._frame_seq += 1
             compact = ScreenFrame(
                 jpeg_bytes=compact.jpeg_bytes,
@@ -984,6 +987,8 @@ class SkyDiveRuntime:
                 and self._frame_provider is not None
             ):
                 cand = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
+                if cand is not None:
+                    cand = self._downscale_frame(cand, self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
                 if cand is not None and self._visual_diff_ratio(self._latest_frame.jpeg_bytes, cand.jpeg_bytes) < 0.015:
                     initial_frame = self._latest_frame
                 else:
