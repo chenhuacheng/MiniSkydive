@@ -184,6 +184,12 @@ class AgentConfig:
     early_action_max_per_utterance: int = 5
     # Upper bound for a single `wait MS` action (the model's requests are clamped to this)
     max_wait_ms: int = 5000
+    # Generic speed toggles (env-overridable for A/B):
+    # chain safe non-observational commands (open_app + open_url) into one fast turn
+    allow_safe_command_chaining: bool = True
+    # trust a clean fast `done` (no errors/escalation/cycle) and skip the extra final reflect.
+    # Default off to keep the upstream verify contract; enable with SKYDIVE_REFLECT_SKIP_FINAL_DONE=1.
+    reflect_skip_final_on_clean_done: bool = False
     # Voice input sensitivity gates (0 / "" = disabled)
     voice_min_chars: int = 0  # ignore transcripts shorter than N meaningful characters
     voice_command_prefixes: str = ""  # comma-separated command-prefix allowlist for noisy rooms
@@ -371,6 +377,15 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             cfg.agent.jpeg_quality = int(v.strip())
         except ValueError:
             pass
+    if v := os.environ.get("SKYDIVE_POST_ACTION_SETTLE_MS"):
+        try:
+            cfg.agent.post_action_settle_ms = int(v.strip())
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_ALLOW_COMMAND_CHAIN"):
+        cfg.agent.allow_safe_command_chaining = v.strip().lower() not in {"0", "false", "no", "off"}
+    if v := os.environ.get("SKYDIVE_REFLECT_SKIP_FINAL_DONE"):
+        cfg.agent.reflect_skip_final_on_clean_done = v.strip().lower() not in {"0", "false", "no", "off"}
     if v := os.environ.get("SKYDIVE_PREFER_LOCAL_MOUSE"):
         cfg.agent.prefer_local_mouse = v.strip().lower() not in {"0", "false", "no", "off"}
     # Per-machine LLM API key stored outside the signed .app bundle (so switching providers

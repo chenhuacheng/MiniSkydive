@@ -43,6 +43,11 @@ def test_input_text_routes_to_app_session(tmp_path):
                     sid = ev.get("session") or (ev.get("data") or {}).get("session") or (ev.get("data") or {}).get("session_id")
                     break
             assert sid and sid.startswith("s_")
+            # App-session routing also works for context/clear
+            clr = client.post("/v1/context/clear", json={"session_id": sid})
+            assert clr.status_code == 200 and clr.json()["ok"] is True
+            stats = client.get(f"/v1/context?session_id={sid}")
+            assert stats.status_code == 200 and stats.json().get("kept_turns", 0) == 0
             resp = client.post("/v1/input/text", json={"session_id": sid, "text": "hello"})
             assert resp.status_code == 200
             body = resp.json()

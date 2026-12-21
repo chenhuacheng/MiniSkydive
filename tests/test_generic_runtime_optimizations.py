@@ -61,3 +61,124 @@ def test_generic_optimization_env_overrides(tmp_path, monkeypatch):
     cfg = load_config(cfg_path)
     assert cfg.agent.max_wait_ms == 3500
     assert cfg.agent.voice_stop_words == "停,取消"
+
+
+def test_generic_speed_env_overrides(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for k in ("SKYDIVE_ALLOW_COMMAND_CHAIN", "SKYDIVE_REFLECT_SKIP_FINAL_DONE", "SKYDIVE_POST_ACTION_SETTLE_MS"):
+        monkeypatch.delenv(k, raising=False)
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("[agent]\n", encoding="utf-8")
+    d = load_config(cfg_path)
+    assert d.agent.allow_safe_command_chaining is True
+    assert d.agent.reflect_skip_final_on_clean_done is False
+    assert d.agent.post_action_settle_ms == 250  # dataclass default when config.toml has no value
+    monkeypatch.setenv("SKYDIVE_ALLOW_COMMAND_CHAIN", "0")
+    monkeypatch.setenv("SKYDIVE_REFLECT_SKIP_FINAL_DONE", "1")
+    monkeypatch.setenv("SKYDIVE_POST_ACTION_SETTLE_MS", "100")
+    c = load_config(cfg_path)
+    assert c.agent.allow_safe_command_chaining is False
+    assert c.agent.reflect_skip_final_on_clean_done is True
+    assert c.agent.post_action_settle_ms == 100
+
+
+def test_fast_output_chain_hint_toggle():
+    from skydive_agent.agent.runtime import SkyDiveRuntime
+    from skydive_agent.config import AppConfig
+    cfg_on = AppConfig(); cfg_on.agent.allow_safe_command_chaining = True
+    # avoid heavy runtime construction: call unbound helper through a tiny shim
+    class _Shim:
+        def __init__(self, cfg): self.cfg = cfg
+        _fast_output_instruction = SkyDiveRuntime._fast_output_instruction
+    assert "CHAINING" in _Shim(cfg_on)._fast_output_instruction()
+    cfg_off = AppConfig(); cfg_off.agent.allow_safe_command_chaining = False
+    assert "CHAINING" not in _Shim(cfg_off)._fast_output_instruction()
+
+
+def test_reflect_skip_on_clean_fast_done(tmp_path):
+    import asyncio, json
+    from skydive_agent.actions.executor import DryRunExecutor
+    from skydive_agent.agent.runtime import SkyDiveRuntime
+    from skydive_agent.audio.asr import MockASR
+    from skydive_agent.config import AppConfig
+    from skydive_agent.context.history_store import HistoryStore
+    from skydive_agent.llm.client import LLMCallResult
+
+    class _LLM:
+        def __init__(self): self.last_usage = {}; self.last_ttft_ms = 5.0; self.reflects = 0
+        async def stream_fast_action(self, messages):
+            yield 'say "done ok"\ndone "ok"\n'
+        async def reflect_low_thinking(self, messages):
+            self.reflects += 1
+            return LLMCallResult(content=json.dumps({"task_completed": True, "should_continue": False, "next_action_plan": ""}), reasoning_content="", elapsed_ms=1.0, usage={})
+        async def aclose(self): return None
+
+    def run(skip: bool):
+        cfg = AppConfig(); cfg.context.runs_dir = str(tmp_path); cfg.agent.dry_run = True
+        cfg.agent.reflect_mode = "always"; cfg.agent.reflect_skip_final_on_clean_done = skip
+        llm = _LLM()
+        rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR("hi"), executor=DryRunExecutor(), history=HistoryStore(tmp_path, session_id="rs"))
+        res = asyncio.run(rt.submit_text("do it", source="text", wait=True))
+        return res.get("status"), llm.reflects
+
+    assert run(False) == ("completed", 1)   # legacy: always verifies via reflect
+    assert run(True) == ("completed", 0)    # clean fast done trusted -> no extra reflect
+
+
+def test_reflect_slow_tool_repeat_loop_guard(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from skydive_agent.actions.executor import DryRunExecutor
+    from skydive_agent.agent.runtime import SkyDiveRuntime
+    from skydive_agent.audio.asr import MockASR
+    from skydive_agent.config import AppConfig
+    from skydive_agent.context.history_store import HistoryStore
+    from skydive_agent.types import ReflectionDecision
+
+    class _EscalateLLM:
+        def __init__(self):
+            self.last_usage = {}; self.last_ttft_ms = 5.0
+        async def stream_fast_action(self, messages):
+            yield 'escalate "need browser state via bash"\n'
+        async def reflect_low_thinking(self, messages):
+            raise AssertionError("not used")
+        async def aclose(self):
+            return None
+
+    async def _run():
+        cfg = AppConfig()
+        cfg.context.runs_dir = str(tmp_path)
+        cfg.agent.dry_run = True
+        cfg.agent.max_steps_per_task = 8
+        cfg.agent.allow_slow_bash = True
+        cfg.agent.slow_max_tool_rounds = 12
+        rt = SkyDiveRuntime(
+            cfg,
+            llm=_EscalateLLM(),
+            asr=MockASR("hi"),
+            executor=DryRunExecutor(),
+            history=HistoryStore(tmp_path, session_id="loopguard"),
+        )
+        calls = {"bash": 0}
+
+        def _decision():
+            return SimpleNamespace(
+                decision=ReflectionDecision(task_completed=False, should_continue=True, next_action_plan="run_bash echo hi"),
+                elapsed_ms=1.0, usage={}, reasoning_content="", evicted_before_call=False,
+            )
+
+        async def fake_eval(**kw):
+            return _decision()
+
+        async def fake_eval_bash(**kw):
+            calls["bash"] += 1
+            return _decision()
+
+        rt.reflector.evaluate = fake_eval
+        rt.reflector.evaluate_with_bash = fake_eval_bash
+        res = await rt.submit_text("inspect page", source="text", wait=True)
+        return res, calls
+
+    res, calls = asyncio.run(_run())
+    assert res["status"] == "stalled"
+    assert calls["bash"] == 2  # third identical run_bash is blocked by the loop guard

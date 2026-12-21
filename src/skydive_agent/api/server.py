@@ -284,8 +284,17 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         removed = await sessions.delete(sid)
         return JSONResponse({"ok": True, "session_id": sid, "deleted": removed})
 
+    def _app_session(sid: str | None):
+        if not sid:
+            return None
+        return sessions._app_sessions.get(_sanitize_session_id(sid) or "")
+
+    def _runtime_for(sid: str | None) -> SkyDiveRuntime:
+        sess = _app_session(sid)
+        return sess.runtime if sess is not None else sessions.get(sid)
+
     async def context_stats(req: Request) -> JSONResponse:
-        target = sessions.get(_extract_session_id(req))
+        target = _runtime_for(_extract_session_id(req))
         return JSONResponse(target.memory.stats())
 
     async def context_clear(req: Request) -> JSONResponse:
@@ -296,7 +305,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 body = json.loads(raw)
         except Exception:
             body = {}
-        target = sessions.get(_extract_session_id(req, body))
+        target = _runtime_for(_extract_session_id(req, body))
         target.memory.clear()
         target._initial_frame_recorded = False
         return JSONResponse({"ok": True, "session_id": target.session_id, "context": target.memory.stats()})
@@ -401,7 +410,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 body = json.loads(raw)
         except Exception:
             body = {}
-        target = sessions.get(_extract_session_id(req, body))
+        target = _runtime_for(_extract_session_id(req, body))
         await target.stop_current(reason="api_stop")
         return JSONResponse({"ok": True, "session_id": target.session_id, "status": target.status()})
 

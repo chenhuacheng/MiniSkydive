@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import io
 import math
+import re
 import time
 from typing import Any, Awaitable, Callable
 
@@ -50,6 +51,12 @@ _FAST_OUTPUT = (
 )
 
 _CLICK_VERBS = frozenset({"click", "double_click", "right_click"})
+
+_CHAIN_HINT = (
+    "CHAINING: when both targets are already known you MAY emit `open_app \"App\"` and `open_url \"https://...\"` "
+    "(and optionally one `wait MS`) together in the SAME turn on separate lines — they do not need an intermediate "
+    "screenshot. UI click/type/press/scroll steps still require one action per turn so you can see the updated screen.\n"
+)
 
 
 def clamp_wait_ms(raw_ms: Any, max_wait_ms: int = 5000) -> int:
@@ -267,6 +274,10 @@ class SkyDiveRuntime:
                 ), pt
         except Exception:
             return frame, pt
+
+    def _fast_output_instruction(self) -> str:
+        hint = _CHAIN_HINT if getattr(self.cfg.agent, "allow_safe_command_chaining", False) else ""
+        return _FAST_OUTPUT + hint
 
     @staticmethod
     def _downscale_frame(frame: ScreenFrame, max_edge: int, jpeg_quality: int = 65) -> ScreenFrame:
@@ -1011,6 +1022,7 @@ class SkyDiveRuntime:
         post_action_stale_note = ""
         recent_signatures: list[str] = []
         consecutive_waits = 0
+        stalled_tool_cycles = 0
         from_reflect = False
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
@@ -1104,7 +1116,7 @@ class SkyDiveRuntime:
                         f"{frame_info}\n"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
-                        + _FAST_OUTPUT
+                        + self._fast_output_instruction()
                     )
                 elif step == 1:
                     attach_frame = initial_frame
@@ -1114,7 +1126,7 @@ class SkyDiveRuntime:
                         f"New user request ({source}): {goal}\n"
                         f"{_res_note(attach_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
-                        + _FAST_OUTPUT
+                        + self._fast_output_instruction()
                     )
                 elif not from_reflect:
                     # Fast closed-loop continuation: feed the freshly captured post-action screenshot
@@ -1160,7 +1172,7 @@ class SkyDiveRuntime:
                         f"{post_action_stale_note}{stream_notes}"
                         f"{plan_line}"
                         "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
-                        + _FAST_OUTPUT
+                        + self._fast_output_instruction()
                     )
                     pending_fast_summary = ""
                 else:
@@ -1206,7 +1218,7 @@ class SkyDiveRuntime:
                         f"{post_action_stale_note}{stream_notes}"
                         f"Execute the planner's next_action_plan: {active_plan}"
                         f"{recall_block}"
-                        + _FAST_OUTPUT
+                        + self._fast_output_instruction()
                     )
                     recalled_history = ""
 
@@ -1419,6 +1431,8 @@ class SkyDiveRuntime:
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 if had_gui_action:
                     any_gui_executed_in_task = True
+                    if not fast_escalated:
+                        stalled_tool_cycles = 0
                 if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
                     await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
 
@@ -1570,6 +1584,20 @@ class SkyDiveRuntime:
                         )
                     needs_reflect = False
 
+                # Trust a clean fast `done`: skip the extra verification reflect when there were no
+                # errors/escalations/cycles/no-op stops (configurable; env SKYDIVE_REFLECT_SKIP_FINAL_DONE).
+                if (
+                    getattr(self.cfg.agent, "reflect_skip_final_on_clean_done", False)
+                    and fast_emitted_done
+                    and not had_error
+                    and not fast_escalated
+                    and not repeated_same_action
+                    and not empty_stop
+                    and not fast_gave_up_noop
+                    and not proactive_watch
+                ):
+                    needs_reflect = False
+
                 if not needs_reflect:
                     all_steps.append({
                         "step": step,
@@ -1686,6 +1714,8 @@ class SkyDiveRuntime:
                     # AND controlled local bash execution (`run_bash ...`), strictly Append-Only for 100% KV hit.
                     tool_rounds = 0
                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
+                    seen_tool_sigs: dict[str, int] = {}
+                    tool_stalled_now = False
                     while decision.should_continue and tool_rounds < max_tool_rounds:
                         recall_req = parse_recall_directive(decision.next_action_plan)
                         bash_cmd = (
@@ -1695,6 +1725,14 @@ class SkyDiveRuntime:
                         )
                         if recall_req is None and bash_cmd is None:
                             break
+                        # Generic loop guard: abort when the same slow tool command (e.g. the same
+                        # failing run_bash osascript) would be executed a third time in this reflect phase.
+                        tool_sig = re.sub(r"\s+", " ", str(bash_cmd or decision.next_action_plan or "")).strip().lower()
+                        if tool_sig and seen_tool_sigs.get(tool_sig, 0) >= 2:
+                            print(f"[REFLECT] repeated identical slow tool {len(seen_tool_sigs)} cmd(s); breaking tool loop", flush=True)
+                            tool_stalled_now = True
+                            break
+                        seen_tool_sigs[tool_sig] = seen_tool_sigs.get(tool_sig, 0) + 1
                         tool_rounds += 1
                         if recall_req is not None:
                             await self._emit("history.recalling", step=step, request=decision.next_action_plan[:80])
@@ -1772,6 +1810,21 @@ class SkyDiveRuntime:
                     think_recorder.cancel()
                     await asyncio.gather(think_recorder, return_exceptions=True)
 
+                # Generic stall guard: if a reflect phase ran slow tools and still hands back another
+                # run_bash/recall plan (no GUI progress), count a stalled cycle. Repeated identical tool
+                # commands or two stalled cycles in a row end the task with status "stalled" instead of
+                # spinning through the whole step budget.
+                plan_is_tool = (
+                    parse_recall_directive(decision.next_action_plan) is not None
+                    or (self.cfg.agent.allow_slow_bash and parse_bash_directive(decision.next_action_plan) is not None)
+                )
+                if tool_stalled_now:
+                    stalled_tool_cycles += 2
+                elif tool_rounds > 0 and decision.should_continue and not decision.task_completed and plan_is_tool:
+                    stalled_tool_cycles += 1
+                elif decision.task_completed or not decision.should_continue:
+                    stalled_tool_cycles = 0
+
                 # Grab any final post-think frames if the screen actually changed meaningfully while thinking
                 if self._live_stream_frames:
                     for saved_end in self._drain_live_frames(label="during_think"):
@@ -1835,6 +1888,16 @@ class SkyDiveRuntime:
                     break
                 if not decision.should_continue:
                     final_status = "paused"
+                    break
+                if stalled_tool_cycles >= 2:
+                    print("[REFLECT] stalled: slow-tool plan made no progress; stopping task", flush=True)
+                    await self._emit(
+                        "assistant.reply",
+                        step=step,
+                        source="reflect",
+                        text="我这边卡住了（工具调用反复没有进展），先停下来。请告诉我新的指示或让我换个方式继续。",
+                    )
+                    final_status = "stalled"
                     break
                 active_plan = decision.next_action_plan
 
