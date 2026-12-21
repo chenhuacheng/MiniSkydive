@@ -257,9 +257,10 @@ public final class QuartzActionExecutor: @unchecked Sendable {
             return
         }
         ev.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
-        if clickState > 1 {
-            ev.setIntegerValueField(.mouseEventClickState, value: clickState)
-        }
+        // Always stamp ClickState (>=1) on synthesized mouse events: events default to 0, and
+        // custom-drawn / hybrid controls (e.g. WeCom's sidebar tiles) drop clicks whose click
+        // count is 0. Matches the Python MacOSExecutor fix.
+        ev.setIntegerValueField(.mouseEventClickState, value: max(1, clickState))
         ev.post(tap: .cghidEventTap)
     }
 

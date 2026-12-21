@@ -72,6 +72,20 @@ def _is_incomplete_partial_prefix(text: str) -> bool:
     return compact in _INCOMPLETE_PARTIAL_PREFIXES
 
 
+def _parse_voice_prefixes(raw: str) -> tuple[str, ...]:
+    return tuple(p.strip() for p in re.split(r"[,，;；|]+", raw or "") if p.strip())
+
+
+def _voice_gate_reason(text: str, *, min_chars: int = 0, prefixes: tuple[str, ...] = ()) -> str | None:
+    """Return a rejection reason when a transcript should not start a task (noisy-room gate)."""
+    compact = re.sub(r"[\s。，！？,.!?…~～、]+", "", text or "")
+    if min_chars > 0 and len(compact) < min_chars:
+        return f"too_short({len(compact)}<{min_chars})"
+    if prefixes and not any(compact.startswith(p) for p in prefixes):
+        return "no_command_prefix"
+    return None
+
+
 def resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
     """Fast linear PCM16 mono resampler (e.g. 24 kHz App mic -> 16 kHz Silero VAD)."""
     if src_rate == dst_rate or len(pcm) < 4:
@@ -394,6 +408,28 @@ class _SkydiveWireExecutor:
         # Android phone target (ADB) or headless/WebConsole session without an App ScreenCaptureKit stream:
         # execute touch/GUI/keyboard/wait actions directly via the resolved target executor.
         target_kind = self._session._resolved_target()
+
+        # macOS click fix: the App's Swift QuartzActionExecutor only stamps kCGMouseEventClickState
+        # when clickState > 1, so single synthesized clicks carry clickCount=0 and custom-drawn
+        # controls (e.g. WeCom's sidebar `邮件` tile) silently drop them. Execute macOS mouse clicks
+        # in-process via MacOSExecutor, which always stamps ClickState >= 1.
+        if (
+            target_kind == "macos"
+            and verb in ("click", "double_click", "right_click")
+            and getattr(self._session.runtime.cfg.agent, "prefer_local_mouse", True)
+        ):
+            click_frame = self._session.latest_app_frame or frame
+            if self._session.mode == "dry-run":
+                return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
+            if click_frame and click_frame.width > 0 and click_frame.height > 0 and "x" in cmd.args and "y" in cmd.args:
+                await self._session.emit(
+                    "touch.ripple",
+                    nx=max(0.0, min(1.0, float(cmd.args["x"]) / click_frame.width)),
+                    ny=max(0.0, min(1.0, float(cmd.args["y"]) / click_frame.height)),
+                )
+            print(f"[MOUSE] local executor `{cmd.raw}` (ClickState>=1 fix)", flush=True)
+            return await self._local_executor().execute(cmd, click_frame)
+
         if (target_kind == "android" or self._session.latest_app_frame is None) and (
             verb == "done"
             or (
@@ -981,9 +1017,15 @@ class SkydiveAppSession:
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
                 cfg_a = self.runtime.cfg.agent
+                gate_reason = _voice_gate_reason(
+                    partial,
+                    min_chars=int(getattr(cfg_a, "voice_min_chars", 0) or 0),
+                    prefixes=_parse_voice_prefixes(getattr(cfg_a, "voice_command_prefixes", "")),
+                )
                 has_instant = match_instant_partial_prep(partial) is not None
                 if (
                     cfg_a.early_action_on_partial
+                    and gate_reason is None
                     and (
                         has_instant
                         or (
@@ -1030,9 +1072,20 @@ class SkydiveAppSession:
                 transcript = asr_ev.text.strip()
                 print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
                 if transcript and not _is_voice_filler(transcript):
-                    self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
-                    await self.emit("live.transcript", role="user", text=transcript, final=True)
-                    await self._start_task(transcript, source="voice")
+                    cfg_v = self.runtime.cfg.agent
+                    gate_reason = _voice_gate_reason(
+                        transcript,
+                        min_chars=int(getattr(cfg_v, "voice_min_chars", 0) or 0),
+                        prefixes=_parse_voice_prefixes(getattr(cfg_v, "voice_command_prefixes", "")),
+                    )
+                    if gate_reason is not None:
+                        print(f"[ASR] Ignored voice input ({gate_reason}): {transcript!r}", flush=True)
+                        self.runtime.set_soft_pause(False)
+                        await self.set_label("Listening" if self.live_on else "Idle")
+                    else:
+                        self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
+                        await self.emit("live.transcript", role="user", text=transcript, final=True)
+                        await self._start_task(transcript, source="voice")
                 else:
                     if transcript:
                         print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)

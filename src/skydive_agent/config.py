@@ -182,6 +182,15 @@ class AgentConfig:
     early_action_on_partial: bool = True
     early_action_min_chars: int = 3
     early_action_max_per_utterance: int = 5
+    # Voice input sensitivity gates (0 / "" = disabled)
+    voice_min_chars: int = 0  # ignore transcripts shorter than N meaningful characters
+    voice_command_prefixes: str = ""  # comma-separated command-prefix allowlist for noisy rooms
+    # Route macOS mouse clicks through the in-process MacOSExecutor (always stamps
+    # kCGMouseEventClickState >= 1) instead of the App Swift executor. Opt-in workaround for App
+    # builds whose Swift QuartzActionExecutor still only stamps ClickState for clickState > 1
+    # (dropping clicks on custom-drawn controls such as WeCom's sidebar tiles).
+    # Enable with SKYDIVE_PREFER_LOCAL_MOUSE=1.
+    prefer_local_mouse: bool = False
     # Slow-model memory recall & controlled bash tool loop
     allow_slow_bash: bool = True
     slow_bash_timeout_s: float = 30.0
@@ -311,6 +320,37 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.agent.adb_path = v.strip()
     if v := os.environ.get("SKYDIVE_COORD_SPACE"):
         cfg.agent.coord_space = v.strip().lower()
+    # VAD / voice sensitivity overrides (keep tuning outside the signed .app bundle)
+    for env_name, attr, cast in (
+        ("SKYDIVE_VAD_SILERO_THRESHOLD", "silero_threshold", float),
+        ("SKYDIVE_VAD_SPEECH_DBFS", "speech_dbfs", float),
+        ("SKYDIVE_VAD_START_MS", "start_ms", int),
+        ("SKYDIVE_VAD_HANGOVER_MS", "hangover_ms", int),
+        ("SKYDIVE_VAD_PARTIAL_MIN_MS", "partial_min_ms", int),
+        ("SKYDIVE_VAD_PARTIAL_INTERVAL_MS", "partial_interval_ms", int),
+    ):
+        raw = os.environ.get(env_name)
+        if raw is not None and raw.strip():
+            try:
+                setattr(cfg.vad, attr, cast(raw.strip()))
+            except ValueError:
+                pass
+    if v := os.environ.get("SKYDIVE_EARLY_ACTION_ON_PARTIAL"):
+        cfg.agent.early_action_on_partial = v.strip().lower() not in {"0", "false", "no", "off"}
+    if v := os.environ.get("SKYDIVE_EARLY_ACTION_MIN_CHARS"):
+        try:
+            cfg.agent.early_action_min_chars = int(v.strip())
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_VOICE_MIN_CHARS"):
+        try:
+            cfg.agent.voice_min_chars = int(v.strip())
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_VOICE_PREFIXES"):
+        cfg.agent.voice_command_prefixes = v.strip()
+    if v := os.environ.get("SKYDIVE_PREFER_LOCAL_MOUSE"):
+        cfg.agent.prefer_local_mouse = v.strip().lower() not in {"0", "false", "no", "off"}
     # Per-machine LLM API key stored outside the signed .app bundle (so switching providers
     # never requires editing/resigning the bundle). Overrides token from .env.local / App env.
     key_file = _default_user_data_dir() / "llm_api_key.txt"
