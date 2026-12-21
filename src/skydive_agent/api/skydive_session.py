@@ -76,6 +76,20 @@ def _parse_voice_prefixes(raw: str) -> tuple[str, ...]:
     return tuple(p.strip() for p in re.split(r"[,，;；|]+", raw or "") if p.strip())
 
 
+def _parse_voice_stop_words(raw: str) -> set[str]:
+    out: set[str] = set()
+    for part in re.split(r"[,，;；|\s]+", raw or ""):
+        compact = re.sub(r"[\s。，！？,.!?…~～、]+", "", part).lower()
+        if compact:
+            out.add(compact)
+    return out
+
+
+def _is_voice_stop_command(text: str, stop_words: set[str]) -> bool:
+    compact = re.sub(r"[\s。，！？,.!?…~～、]+", "", text or "").lower()
+    return bool(compact and compact in stop_words)
+
+
 def _voice_gate_reason(text: str, *, min_chars: int = 0, prefixes: tuple[str, ...] = ()) -> str | None:
     """Return a rejection reason when a transcript should not start a task (noisy-room gate)."""
     compact = re.sub(r"[\s。，！？,.!?…~～、]+", "", text or "")
@@ -1022,6 +1036,8 @@ class SkydiveAppSession:
                     min_chars=int(getattr(cfg_a, "voice_min_chars", 0) or 0),
                     prefixes=_parse_voice_prefixes(getattr(cfg_a, "voice_command_prefixes", "")),
                 )
+                if _is_voice_stop_command(partial, _parse_voice_stop_words(getattr(cfg_a, "voice_stop_words", ""))):
+                    gate_reason = "stop_command"
                 has_instant = match_instant_partial_prep(partial) is not None
                 if (
                     cfg_a.early_action_on_partial
@@ -1071,8 +1087,19 @@ class SkydiveAppSession:
                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
                 transcript = asr_ev.text.strip()
                 print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
+                cfg_v = self.runtime.cfg.agent
+                if transcript and _is_voice_stop_command(
+                    transcript, _parse_voice_stop_words(getattr(cfg_v, "voice_stop_words", ""))
+                ):
+                    print(f"[ASR] Voice stop command: {transcript!r}", flush=True)
+                    if not self.runtime.is_idle:
+                        await self.emit("live.transcript", role="user", text=transcript, final=True)
+                        await self.runtime.stop_current(reason="user_voice_stop")
+                        await self._close_active_tasks("stopped", outcome="cancelled", reason="user_voice_stop")
+                    self.runtime.set_soft_pause(False)
+                    await self.set_label("Listening" if self.live_on else "Idle")
+                    return
                 if transcript and not _is_voice_filler(transcript):
-                    cfg_v = self.runtime.cfg.agent
                     gate_reason = _voice_gate_reason(
                         transcript,
                         min_chars=int(getattr(cfg_v, "voice_min_chars", 0) or 0),

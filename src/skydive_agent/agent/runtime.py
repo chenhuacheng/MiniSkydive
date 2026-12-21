@@ -49,6 +49,52 @@ _FAST_OUTPUT = (
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
 
+_CLICK_VERBS = frozenset({"click", "double_click", "right_click"})
+
+
+def clamp_wait_ms(raw_ms: Any, max_wait_ms: int = 5000) -> int:
+    """Clamp a model-requested `wait MS` into [50, max_wait_ms] (default cap 5000 ms)."""
+    try:
+        ms = int(raw_ms)
+    except (TypeError, ValueError):
+        ms = 500
+    cap = max(50, int(max_wait_ms if max_wait_ms is not None else 5000))
+    return max(50, min(ms, cap))
+
+
+def _click_no_change_message(
+    before_jpeg: bytes | None,
+    after_jpeg: bytes | None,
+    step_results: list[ActionResult],
+    diff_ratio_fn: Callable[[bytes, bytes], float],
+) -> str:
+    """Generic feedback when an executed click produced no visible screen change.
+
+    Helps the fast loop recover from a missed click (aim at the control center) instead of
+    repeating the same coordinates or waiting blindly. Text-field clicks are explicitly exempted.
+    """
+    ok_clicks = [
+        r for r in step_results
+        if r.ok and r.command.verb.lower() in _CLICK_VERBS
+    ]
+    if not ok_clicks or not before_jpeg or not after_jpeg:
+        return ""
+    try:
+        ratio = float(diff_ratio_fn(before_jpeg, after_jpeg))
+    except Exception:
+        ratio = 1.0
+    if ratio >= 0.003:
+        return ""
+    pts = ", ".join(
+        f"({r.command.args.get('x')}, {r.command.args.get('y')})" for r in ok_clicks
+    )
+    return (
+        f"NOTE: the screen did not visibly change after your last click at {pts}. "
+        "If that click was meant to open or trigger a control, it may have missed — look closely and aim for the "
+        "CENTER of the intended control instead of repeating the same point or waiting blindly. "
+        "If you clicked a text field, continue with typing.\n"
+    )
+
 
 class SkyDiveRuntime:
     def __init__(
@@ -1222,7 +1268,7 @@ class SkyDiveRuntime:
                             # - Wakes immediately (<1ms) when live speech arrives.
                             # - For visual animations, collects a compact multi-frame motion burst rather than aborting on 1 frame.
                             t_w0 = time.perf_counter()
-                            wait_ms = max(50, min(int(cmd.args.get("ms", 500)), 2500))
+                            wait_ms = clamp_wait_ms(cmd.args.get("ms", 500), getattr(self.cfg.agent, "max_wait_ms", 5000))
                             if not self._live_speech_event.is_set() and not self._cancel_event.is_set():
                                 if not self._live_stream_frames and not self._live_stream_notes:
                                     self._live_stream_event.clear()
@@ -1386,6 +1432,13 @@ class SkyDiveRuntime:
                         "IMPORTANT: the post-action screenshot above could NOT be confirmed as fresh "
                         "(screen stream lagged behind your last action). Do NOT blindly repeat a toggle action "
                         "such as pressing space or clicking play/pause; emit `wait 600` and re-check first.\n"
+                    )
+                if post_frame is not None and had_gui_action and not is_pure_wait and latest_attached is not None:
+                    post_action_stale_note += _click_no_change_message(
+                        latest_attached.jpeg_bytes,
+                        post_frame.jpeg_bytes,
+                        step_results,
+                        self._visual_diff_ratio,
                     )
                 marker_pt: tuple[int, int] | None = None
                 if post_frame is not None and had_gui_action and not is_pure_wait:

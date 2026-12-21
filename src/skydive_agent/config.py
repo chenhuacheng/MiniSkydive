@@ -182,9 +182,14 @@ class AgentConfig:
     early_action_on_partial: bool = True
     early_action_min_chars: int = 3
     early_action_max_per_utterance: int = 5
+    # Upper bound for a single `wait MS` action (the model's requests are clamped to this)
+    max_wait_ms: int = 5000
     # Voice input sensitivity gates (0 / "" = disabled)
     voice_min_chars: int = 0  # ignore transcripts shorter than N meaningful characters
     voice_command_prefixes: str = ""  # comma-separated command-prefix allowlist for noisy rooms
+    # Voice "stop/cancel" control words: exact-match transcripts stop the running task instead of
+    # starting a new one (and bypass voice_min_chars / voice_command_prefixes).
+    voice_stop_words: str = "停,停下,停止,取消,别动,算了,暂停,stop,cancel,pause"
     # Route macOS mouse clicks through the in-process MacOSExecutor (always stamps
     # kCGMouseEventClickState >= 1) instead of the App Swift executor. Opt-in workaround for App
     # builds whose Swift QuartzActionExecutor still only stamps ClickState for clickState > 1
@@ -349,6 +354,13 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             pass
     if v := os.environ.get("SKYDIVE_VOICE_PREFIXES"):
         cfg.agent.voice_command_prefixes = v.strip()
+    if v := os.environ.get("SKYDIVE_VOICE_STOP_WORDS"):
+        cfg.agent.voice_stop_words = v.strip()
+    if v := os.environ.get("SKYDIVE_MAX_WAIT_MS"):
+        try:
+            cfg.agent.max_wait_ms = int(v.strip())
+        except ValueError:
+            pass
     if v := os.environ.get("SKYDIVE_PREFER_LOCAL_MOUSE"):
         cfg.agent.prefer_local_mouse = v.strip().lower() not in {"0", "false", "no", "off"}
     # Per-machine LLM API key stored outside the signed .app bundle (so switching providers
