@@ -556,6 +556,12 @@ class _SkydiveWireExecutor:
         )
 
 
+# Fresh App launches: the first WS connection can end up with no microphone PCM frames until the App
+# reconnects once (its 2nd `session.created` re-inits mic capture). If no audio arrives shortly after
+# connect / live.start, close the WS with 1012 so the App reconnects itself; cap at 2 tries.
+_MIC_KICK_STATE = {"attempts": 0, "last_ts": 0.0}
+
+
 class SkydiveAppSession:
     """One connected `Skydive-Agent.app` WebSocket session backed by `SkyDiveRuntime`."""
 
@@ -1168,6 +1174,22 @@ class SkydiveAppSession:
             # 24 kHz mono PCM16 from App MicStreamer
             if len(payload) % 2:
                 return
+            # [AUDIO_RX] diagnostic: confirm App mic frames arrive (rate-limited to ~1s)
+            import time as _t, array as _arr, math as _m
+            self._audio_rx_count = getattr(self, "_audio_rx_count", 0) + 1
+            if self._audio_rx_count == 1:
+                _MIC_KICK_STATE["attempts"] = 0
+            _now = _t.monotonic()
+            if _now - getattr(self, "_audio_rx_last_log", 0.0) >= 1.0:
+                self._audio_rx_last_log = _now
+                _a = _arr.array("h"); _a.frombytes(payload[: len(payload) // 2 * 2])
+                _rms = _m.sqrt(sum(float(v) * v for v in _a) / max(1, len(_a)))
+                _db = 20.0 * _m.log10(_rms / 32768.0) if _rms > 0 else -120.0
+                print(
+                    f"[AUDIO_RX] pkts={self._audio_rx_count} bytes={len(payload)} rms={_db:.1f}dBFS "
+                    f"live_on={self.live_on} muted={getattr(self, '_ptt_only', False)}",
+                    flush=True,
+                )
             if self.live_on:
                 pcm16k = resample_pcm16(payload, 24000, self.runtime.cfg.vad.sample_rate)
                 if not self._audio_logged_nonzero:
@@ -1203,6 +1225,26 @@ class SkydiveAppSession:
                 if len(self._ptt_audio) + len(payload) <= 24000 * 2 * 120:
                     self._ptt_audio.extend(payload)
 
+    async def _kick_ws_if_mic_silent(self, delay: float = 3.0) -> None:
+        """Reconnect once if App's mic stream produced zero PCM frames (see _MIC_KICK_STATE)."""
+        try:
+            await asyncio.sleep(delay)
+            if not self.live_on or getattr(self, "_audio_rx_count", 0) > 0:
+                return
+            now = time.monotonic()
+            if now - _MIC_KICK_STATE["last_ts"] < 3.0 or _MIC_KICK_STATE["attempts"] >= 2:
+                return
+            _MIC_KICK_STATE["last_ts"] = now
+            _MIC_KICK_STATE["attempts"] += 1
+            print(
+                f"[WS] no mic frames after connect -> reconnect once to re-init App mic "
+                f"(attempt {_MIC_KICK_STATE['attempts']}/2)",
+                flush=True,
+            )
+            await self.ws.close(code=1012)
+        except Exception:
+            pass
+
     async def handle_json(self, raw_text: str) -> None:
         try:
             event = json.loads(raw_text)
@@ -1235,6 +1277,7 @@ class SkydiveAppSession:
                 self.live_on = d["live"]
                 if not self.live_on:
                     self.status_label = "Paused"
+                print(f"[WS] session.create live={d.get('live')} -> live_on={self.live_on}", flush=True)
 
             await self.emit(
                 "session.created",
@@ -1244,6 +1287,8 @@ class SkydiveAppSession:
                 decider=f"low-think-json({self.runtime.cfg.llm.reflect_reasoning_effort})",
             )
             await self.emit("computer.label.updated", label=self.status_label)
+            if self.live_on:
+                asyncio.create_task(self._kick_ws_if_mic_silent())
             return
 
         if etype == "media.frame.meta":
@@ -1295,6 +1340,8 @@ class SkydiveAppSession:
 
         if etype == "live.start":
             self.live_on = True
+            print("[WS] live.start -> live_on=True", flush=True)
+            asyncio.create_task(self._kick_ws_if_mic_silent())
             self._watch_paused_by_escape = False
             self.runtime.vad.reset()
             if hasattr(self.runtime.asr, "prewarm"):
@@ -1311,6 +1358,7 @@ class SkydiveAppSession:
 
         if etype == "live.stop":
             self.live_on = False
+            print("[WS] live.stop -> live_on=False", flush=True)
             self._utterance_gen += 1
             self._cancel_partial_asr()
             self.runtime.vad.reset()
@@ -1340,6 +1388,7 @@ class SkydiveAppSession:
 
         if etype == "computer.input.nack":
             scope = str(d.get("scope", "user"))
+            print(f"[WS] nack scope={scope}", flush=True)
             self._watch_paused_by_escape = True
             await self.runtime.stop_current(reason=f"nack:{scope}")
             await self._close_active_tasks("stopped", outcome="cancelled", reason=f"nack:{scope}")
@@ -1426,7 +1475,7 @@ class SkydiveAppSession:
                     ts=compact.ts,
                     mime_type=compact.mime_type,
                 )
-                await asyncio.to_thread(self.runtime.history.save_frame, archived, "background_observe")
+                await asyncio.to_thread(self.runtime.history.save_frame, archived, label="background_observe")
                 self.runtime._latest_frame = archived
             return
 

@@ -588,12 +588,26 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             asyncio.get_running_loop().call_later(0.08, _terminate)
         return JSONResponse({"ok": True, "shutting_down": True})
 
+    async def ws_reconnect_server(req: Request) -> JSONResponse:
+        """Ask connected App WebSocket session(s) to reconnect (e.g. to re-init App mic capture)."""
+        if not _is_loopback_request(req):
+            return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
+        closed = 0
+        for sess in list(sessions._app_sessions.values()):
+            try:
+                await sess.ws.close(code=1012)
+                closed += 1
+            except Exception:
+                pass
+        return JSONResponse({"ok": True, "closed": closed})
+
     app = Starlette(
         routes=[
             Route("/console", console_page, methods=["GET"]),
             Route("/phone", console_page, methods=["GET"]),
             Route("/health", health, methods=["GET"]),
             Route("/v1/shutdown", shutdown_server, methods=["POST"]),
+            Route("/v1/ws/reconnect", ws_reconnect_server, methods=["POST"]),
             Route("/v1/device", get_device, methods=["GET"]),
             Route("/v1/device", set_device, methods=["POST"]),
             Route("/v1/device/screenshot.jpg", device_screenshot, methods=["GET"]),
