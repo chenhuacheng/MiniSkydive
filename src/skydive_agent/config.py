@@ -184,9 +184,17 @@ class AgentConfig:
     early_action_max_per_utterance: int = 5
     # Upper bound for a single `wait MS` action (the model's requests are clamped to this)
     max_wait_ms: int = 5000
+    # Hard safety cap on reflector / slow-tool LLM calls per task (0/16 -> stall-guard limit)
+    max_reflect_calls_per_task: int = 16
+    # After a click produced no visible change (zoom crop generated), allow one extra fast retry
+    # instead of immediately handing the cycle to reflect.
+    zoom_retry_before_reflect: bool = True
     # Generic speed toggles (env-overridable for A/B):
     # chain safe non-observational commands (open_app + open_url) into one fast turn
     allow_safe_command_chaining: bool = True
+    # enforce command-only fast replies for Qwen4-35B-A3B models only (auto-appended by runtime;
+    # user-typed task text is never modified); env SKYDIVE_FAST_STRICT_OUTPUT
+    fast_strict_command_only: bool = True
     # trust a clean fast `done` (no errors/escalation/cycle) and skip the extra final reflect.
     # Default off to keep the upstream verify contract; enable with SKYDIVE_REFLECT_SKIP_FINAL_DONE=1.
     reflect_skip_final_on_clean_done: bool = False
@@ -367,16 +375,6 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             cfg.agent.max_wait_ms = int(v.strip())
         except ValueError:
             pass
-    if v := os.environ.get("SKYDIVE_FRAME_MAX_EDGE"):
-        try:
-            cfg.agent.watch_max_edge = int(v.strip())
-        except ValueError:
-            pass
-    if v := os.environ.get("SKYDIVE_FRAME_JPEG_QUALITY"):
-        try:
-            cfg.agent.jpeg_quality = int(v.strip())
-        except ValueError:
-            pass
     if v := os.environ.get("SKYDIVE_POST_ACTION_SETTLE_MS"):
         try:
             cfg.agent.post_action_settle_ms = int(v.strip())
@@ -384,8 +382,17 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             pass
     if v := os.environ.get("SKYDIVE_ALLOW_COMMAND_CHAIN"):
         cfg.agent.allow_safe_command_chaining = v.strip().lower() not in {"0", "false", "no", "off"}
+    if v := os.environ.get("SKYDIVE_FAST_STRICT_OUTPUT"):
+        cfg.agent.fast_strict_command_only = v.strip().lower() not in {"0", "false", "no", "off"}
     if v := os.environ.get("SKYDIVE_REFLECT_SKIP_FINAL_DONE"):
         cfg.agent.reflect_skip_final_on_clean_done = v.strip().lower() not in {"0", "false", "no", "off"}
+    if v := os.environ.get("SKYDIVE_MAX_REFLECT_CALLS"):
+        try:
+            cfg.agent.max_reflect_calls_per_task = int(v.strip())
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_ZOOM_RETRY_BEFORE_REFLECT"):
+        cfg.agent.zoom_retry_before_reflect = v.strip().lower() not in {"0", "false", "no", "off"}
     if v := os.environ.get("SKYDIVE_PREFER_LOCAL_MOUSE"):
         cfg.agent.prefer_local_mouse = v.strip().lower() not in {"0", "false", "no", "off"}
     # Per-machine LLM API key stored outside the signed .app bundle (so switching providers

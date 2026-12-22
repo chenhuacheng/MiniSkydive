@@ -49,6 +49,15 @@ _FAST_OUTPUT = (
     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
+_FAST_STRICT_OUTPUT = (
+    "STRICT OUTPUT FORMAT: reply with executable command line(s) ONLY "
+    '(e.g. `click X Y`, `type "..."`, `wait MS`, `open_url "..."`), or `say "..."` + `done "..."`. '
+    "NEVER reply with natural-language narration, progress notes, or explanations "
+    "(such as a sentence describing which button you are about to click). "
+    "A prose-only reply is rejected as an invalid action.\n"
+)
+# Strict block is scoped to Qwen4-35B-A3B family only (e.g. "Qwen4-35B-A3B-FP8"); other models unchanged.
+_FAST_STRICT_OUTPUT_MODEL_MARKERS = ("qwen4-35b-a3b",)
 
 _CLICK_VERBS = frozenset({"click", "double_click", "right_click"})
 
@@ -277,7 +286,67 @@ class SkyDiveRuntime:
 
     def _fast_output_instruction(self) -> str:
         hint = _CHAIN_HINT if getattr(self.cfg.agent, "allow_safe_command_chaining", False) else ""
-        return _FAST_OUTPUT + hint
+        strict = ""
+        if getattr(self.cfg.agent, "fast_strict_command_only", True):
+            model_name = str(getattr(getattr(self.cfg, "llm", None), "model", "") or "").lower()
+            if any(m in model_name for m in _FAST_STRICT_OUTPUT_MODEL_MARKERS):
+                strict = _FAST_STRICT_OUTPUT
+        return _FAST_OUTPUT + strict + hint
+
+    def _make_click_zoom_frame(
+        self,
+        frame: ScreenFrame,
+        x: float,
+        y: float,
+        hi_frame: ScreenFrame | None = None,
+    ) -> tuple[ScreenFrame | None, str]:
+        """Boost small-target grounding after a click produced no visible change.
+
+        Crops a region around the clicked point (preferring a higher-resolution source frame when
+        available), upscales it (2-4x), draws a red circle+cross at the landing point, and returns
+        a ScreenFrame + a note explaining how to map crop pixels back to full-frame coordinates.
+        Generic: no app/control-specific logic.
+        """
+        try:
+            src = hi_frame if (hi_frame is not None and hi_frame.width >= frame.width and hi_frame.jpeg_bytes) else frame
+            if not src or not src.jpeg_bytes or frame.width <= 0 or frame.height <= 0:
+                return None, ""
+            sx = src.width / float(frame.width)
+            sy = src.height / float(frame.height)
+            cx, cy = float(x) * sx, float(y) * sy
+            hw, hh = 120.0 * sx, 85.0 * sy
+            x0 = max(0, int(round(cx - hw))); y0 = max(0, int(round(cy - hh)))
+            x1 = min(src.width, int(round(cx + hw))); y1 = min(src.height, int(round(cy + hh)))
+            if x1 - x0 < 20 or y1 - y0 < 20:
+                return None, ""
+            with Image.open(io.BytesIO(src.jpeg_bytes)) as im:
+                crop = im.convert("RGB").crop((x0, y0, x1, y1))
+            scale = min(640.0 / crop.width, 640.0 / crop.height)
+            scale = max(2.0, scale) if crop.width < 400 else max(1.0, scale)
+            scale = min(scale, 6.0)
+            out = crop.resize((max(1, int(round(crop.width * scale))), max(1, int(round(crop.height * scale)))), Image.Resampling.LANCZOS)
+            d = ImageDraw.Draw(out)
+            px, py = (cx - x0) * scale, (cy - y0) * scale
+            r = 14
+            d.ellipse([px - r, py - r, px + r, py + r], outline=(230, 40, 40), width=3)
+            d.line([px - r - 8, py, px + r + 8, py], fill=(230, 40, 40), width=2)
+            d.line([px, py - r - 8, px, py + r + 8], fill=(230, 40, 40), width=2)
+            buf = io.BytesIO(); out.save(buf, format="JPEG", quality=75)
+            zw, zh = out.size
+            fx0, fy0, fx1, fy1 = x0 / sx, y0 / sy, x1 / sx, y1 / sy
+            note = (
+                f"ZOOM ASSIST: your previous click at ({int(round(x))}, {int(round(y))}) produced NO visible screen change. "
+                f"The LAST attached image is a {scale:.1f}x zoomed crop of full-frame pixels x=[{fx0:.0f}..{fx1:.0f}], y=[{fy0:.0f}..{fy1:.0f}] "
+                f"(crop image is {zw}x{zh}px; the red circle/cross marks where your click landed). "
+                "Use it to find the exact CENTER of the intended control/icon, then output action coordinates in the FULL screenshot's "
+                f"{frame.width}x{frame.height} pixel space: full_x = {fx0:.0f} + zoom_x * ({fx1 - fx0:.0f}/{zw}), "
+                f"full_y = {fy0:.0f} + zoom_y * ({fy1 - fy0:.0f}/{zh}). Do not repeat the same coordinates blindly; "
+                "if you clicked a text field, continue with typing instead.\n"
+            )
+            zoom = ScreenFrame(jpeg_bytes=buf.getvalue(), width=zw, height=zh, seq=frame.seq, ts=time.time(), mime_type="image/jpeg")
+            return zoom, note
+        except Exception:
+            return None, ""
 
     @staticmethod
     def _downscale_frame(frame: ScreenFrame, max_edge: int, jpeg_quality: int = 65) -> ScreenFrame:
@@ -472,8 +541,6 @@ class SkyDiveRuntime:
         if self._frame_provider is not None:
             self._frame_seq += 1
             f = self._frame_provider(self._frame_seq)
-            if f is not None:
-                f = self._downscale_frame(f, self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
             saved = self.history.save_frame(f, label=label)
             self._latest_frame = saved
             self._notify_frame_sync(saved, label)
@@ -496,15 +563,14 @@ class SkyDiveRuntime:
 
     def _store_captured_frame(self, frame: ScreenFrame, label: str) -> ScreenFrame:
         """Sequence, archive, and publish a frame obtained from a pull/fresh capture source."""
-        compact = self._downscale_frame(frame, self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
         self._frame_seq += 1
         sequenced = ScreenFrame(
-            jpeg_bytes=compact.jpeg_bytes,
-            width=compact.width,
-            height=compact.height,
+            jpeg_bytes=frame.jpeg_bytes,
+            width=frame.width,
+            height=frame.height,
             seq=self._frame_seq,
             ts=frame.ts,
-            mime_type=compact.mime_type,
+            mime_type=frame.mime_type,
         )
         saved = self.history.save_frame(sequenced, label=label)
         self._latest_frame = saved
@@ -749,7 +815,7 @@ class SkyDiveRuntime:
 
     def _ingest_live_frame(self, frame: ScreenFrame, *, label: str) -> ScreenFrame:
         """Downscale, deduplicate, sequence, and archive a live stream frame consistently."""
-        compact = self._downscale_frame(frame, self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
+        compact = self._downscale_frame(frame, self.cfg.agent.watch_max_edge)
         if self._latest_frame is not None and compact.jpeg_bytes == self._latest_frame.jpeg_bytes:
             return self._latest_frame
         self._frame_seq += 1
@@ -967,7 +1033,7 @@ class SkyDiveRuntime:
         if instant_clear:
             initial_frame = None
         elif proactive_watch and watch_frame is not None:
-            compact = self._downscale_frame(watch_frame, self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
+            compact = self._downscale_frame(watch_frame, self.cfg.agent.watch_max_edge)
             self._frame_seq += 1
             compact = ScreenFrame(
                 jpeg_bytes=compact.jpeg_bytes,
@@ -998,8 +1064,6 @@ class SkyDiveRuntime:
                 and self._frame_provider is not None
             ):
                 cand = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
-                if cand is not None:
-                    cand = self._downscale_frame(cand, self.cfg.agent.watch_max_edge, self.cfg.agent.jpeg_quality)
                 if cand is not None and self._visual_diff_ratio(self._latest_frame.jpeg_bytes, cand.jpeg_bytes) < 0.015:
                     initial_frame = self._latest_frame
                 else:
@@ -1019,10 +1083,14 @@ class SkyDiveRuntime:
         recalled_history = ""
         pending_fast_frame: ScreenFrame | None = None
         pending_fast_summary = ""
+        pending_zoom_frame: ScreenFrame | None = None
+        pending_zoom_note = ""
         post_action_stale_note = ""
         recent_signatures: list[str] = []
         consecutive_waits = 0
         stalled_tool_cycles = 0
+        reflect_calls = 0
+        zoom_retry_streak = 0
         from_reflect = False
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
@@ -1054,6 +1122,10 @@ class SkyDiveRuntime:
                 # ============================================================
                 attach_frame: ScreenFrame | None = None
                 attach_extra_frames: list[ScreenFrame] = []
+                zoom_frame_turn: ScreenFrame | None = pending_zoom_frame
+                zoom_note_turn: str = pending_zoom_note
+                pending_zoom_frame = None
+                pending_zoom_note = ""
                 had_live_motion = False
                 pin_turn = False
 
@@ -1169,7 +1241,7 @@ class SkyDiveRuntime:
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
                         f"Previous action: {pending_fast_summary}\n"
                         f"{motion_note}"
-                        f"{post_action_stale_note}{stream_notes}"
+                        f"{post_action_stale_note}{zoom_note_turn}{stream_notes}"
                         f"{plan_line}"
                         "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
                         + self._fast_output_instruction()
@@ -1215,7 +1287,7 @@ class SkyDiveRuntime:
                         f"{_res_note(res_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
                         f"{think_update_note}"
-                        f"{post_action_stale_note}{stream_notes}"
+                        f"{post_action_stale_note}{zoom_note_turn}{stream_notes}"
                         f"Execute the planner's next_action_plan: {active_plan}"
                         f"{recall_block}"
                         + self._fast_output_instruction()
@@ -1225,25 +1297,28 @@ class SkyDiveRuntime:
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
+                turn_extra_frames = list(attach_extra_frames or [])
+                if zoom_frame_turn is not None and zoom_note_turn:
+                    turn_extra_frames.append(zoom_frame_turn)
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
 
                 def _commit_ephemeral_user() -> None:
                     if self.memory.append_user(
-                        fast_user_text, frame=attach_frame, extra_frames=attach_extra_frames or None, tag=f"fast_prompt_step_{step}"
+                        fast_user_text, frame=attach_frame, extra_frames=turn_extra_frames or None, tag=f"fast_prompt_step_{step}"
                     ):
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
 
                 if ephemeral_probe:
                     action_messages = self.memory.messages_with_ephemeral_user(
-                        fast_user_text, frame=attach_frame, extra_frames=attach_extra_frames or None
+                        fast_user_text, frame=attach_frame, extra_frames=turn_extra_frames or None
                     )
                 else:
                     evicted_fast = self.memory.append_user(
                         fast_user_text,
                         frame=attach_frame,
-                        extra_frames=attach_extra_frames or None,
+                        extra_frames=turn_extra_frames or None,
                         tag="initial_fast_action" if pin_turn else f"fast_prompt_step_{step}",
                         pinned=pin_turn,
                     )
@@ -1453,12 +1528,42 @@ class SkyDiveRuntime:
                         "such as pressing space or clicking play/pause; emit `wait 600` and re-check first.\n"
                     )
                 if post_frame is not None and had_gui_action and not is_pure_wait and latest_attached is not None:
-                    post_action_stale_note += _click_no_change_message(
+                    click_miss_msg = _click_no_change_message(
                         latest_attached.jpeg_bytes,
                         post_frame.jpeg_bytes,
                         step_results,
                         self._visual_diff_ratio,
                     )
+                    post_action_stale_note += click_miss_msg
+                    if click_miss_msg:
+                        miss_clicks = [
+                            r for r in step_results
+                            if r.ok and r.command.verb.lower() in _CLICK_VERBS
+                            and "x" in r.command.args and "y" in r.command.args
+                        ]
+                        if miss_clicks:
+                            mc = miss_clicks[-1].command.args
+                            hi_src = None
+                            if self._frame_provider is not None:
+                                try:
+                                    cand_src = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
+                                    if cand_src is not None and cand_src.width >= post_frame.width and cand_src.jpeg_bytes:
+                                        hi_src = cand_src
+                                except Exception:
+                                    hi_src = None
+                            zframe, znote = self._make_click_zoom_frame(post_frame, float(mc["x"]), float(mc["y"]), hi_src)
+                            if zframe is not None and znote:
+                                pending_zoom_frame = zframe
+                                pending_zoom_note = znote
+                                print(
+                                    f"[ZOOM] click miss at ({mc['x']}, {mc['y']}) -> attached zoom crop for next fast step",
+                                    flush=True,
+                                )
+                    elif not click_miss_msg and step_results:
+                        # A later non-miss step clears any stale zoom assist.
+                        pending_zoom_frame = None
+                        pending_zoom_note = ""
+                        zoom_retry_streak = 0
                 marker_pt: tuple[int, int] | None = None
                 if post_frame is not None and had_gui_action and not is_pure_wait:
                     post_frame, marker_pt = self._annotate_pointer_marker(
@@ -1489,6 +1594,17 @@ class SkyDiveRuntime:
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
+                if (
+                    repeated_same_action
+                    and pending_zoom_frame is not None
+                    and zoom_retry_streak < 1
+                    and getattr(self.cfg.agent, "zoom_retry_before_reflect", True)
+                ):
+                    # Missed click with a fresh zoom crop: give fast ONE extra retry instead of
+                    # spending a reflect round-trip first.
+                    zoom_retry_streak += 1
+                    repeated_same_action = False
+                    print("[ZOOM] repeated click-with-no-change -> fast retry once with zoom crop (skipping reflect)", flush=True)
                 fast_stopped = (
                     (not step_results)
                     or fast_emitted_done
@@ -1609,6 +1725,18 @@ class SkyDiveRuntime:
                     final_status = "completed"
                     break
 
+                max_reflect_calls = max(1, int(getattr(self.cfg.agent, "max_reflect_calls_per_task", 16) or 16))
+                if reflect_calls >= max_reflect_calls:
+                    print("[REFLECT] hard cap reached; stopping stalled task", flush=True)
+                    await self._emit(
+                        "assistant.reply",
+                        step=step,
+                        source="reflect",
+                        text="我这边卡住了（规划/工具调用达到上限），先停下来。请给我新的指示或换个方式继续。",
+                    )
+                    final_status = "stalled"
+                    break
+
                 # ============================================================
                 # (b) POST-BURST LOW-THINK PLANNER & VERIFIER PHASE:
                 #     Verifies completion quality and produces an ordered
@@ -1680,6 +1808,7 @@ class SkyDiveRuntime:
                 think_recorder = asyncio.create_task(_record_frames_during_think())
                 try:
                     await self._emit("reflection.started", step=step)
+                    reflect_calls += 1
                     report = await self.reflector.evaluate(
                         goal=goal,
                         step=step,
@@ -1716,7 +1845,7 @@ class SkyDiveRuntime:
                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
                     seen_tool_sigs: dict[str, int] = {}
                     tool_stalled_now = False
-                    while decision.should_continue and tool_rounds < max_tool_rounds:
+                    while decision.should_continue and tool_rounds < max_tool_rounds and reflect_calls < max_reflect_calls:
                         recall_req = parse_recall_directive(decision.next_action_plan)
                         bash_cmd = (
                             parse_bash_directive(decision.next_action_plan)
@@ -1754,6 +1883,7 @@ class SkyDiveRuntime:
                                 matched_lines=recalled.total_matched_lines,
                                 attached_frames=len(recalled.frames),
                             )
+                            reflect_calls += 1
                             report = await self.reflector.evaluate_with_recall(
                                 goal=goal,
                                 step=step,
@@ -1787,6 +1917,7 @@ class SkyDiveRuntime:
                                 timed_out=bash_res.timed_out,
                                 elapsed_ms=round(bash_res.elapsed_ms, 1),
                             )
+                            reflect_calls += 1
                             report = await self.reflector.evaluate_with_bash(
                                 goal=goal,
                                 step=step,

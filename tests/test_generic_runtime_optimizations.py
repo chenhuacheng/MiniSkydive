@@ -95,6 +95,31 @@ def test_fast_output_chain_hint_toggle():
     assert "CHAINING" not in _Shim(cfg_off)._fast_output_instruction()
 
 
+def test_fast_output_strict_command_toggle(tmp_path, monkeypatch):
+    from skydive_agent.agent.runtime import SkyDiveRuntime
+    from skydive_agent.config import AppConfig
+    class _Shim:
+        def __init__(self, cfg): self.cfg = cfg
+        _fast_output_instruction = SkyDiveRuntime._fast_output_instruction
+    # default ON in code, auto-appended ONLY for Qwen4-35B-A3B family models
+    cfg_q = AppConfig(); cfg_q.llm.model = "Qwen4-35B-A3B-FP8"
+    out_q = _Shim(cfg_q)._fast_output_instruction()
+    assert "STRICT OUTPUT FORMAT" in out_q
+    assert "User request" not in out_q  # instruction is runtime-added, not injected into user text
+    for other in ("deepseek-flash", "hy4-flash", "holo3"):
+        cfg_o = AppConfig(); cfg_o.llm.model = other
+        assert "STRICT OUTPUT FORMAT" not in _Shim(cfg_o)._fast_output_instruction(), other
+    # can be disabled via attribute or env (Qwen4 then loses the strict block too)
+    cfg_off = AppConfig(); cfg_off.llm.model = "Qwen4-35B-A3B-FP8"; cfg_off.agent.fast_strict_command_only = False
+    assert "STRICT OUTPUT FORMAT" not in _Shim(cfg_off)._fast_output_instruction()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SKYDIVE_FAST_STRICT_OUTPUT", "0")
+    cfg_path = tmp_path / "config.toml"; cfg_path.write_text("[agent]\n", encoding="utf-8")
+    assert load_config(cfg_path).agent.fast_strict_command_only is False
+    monkeypatch.setenv("SKYDIVE_FAST_STRICT_OUTPUT", "1")
+    assert load_config(cfg_path).agent.fast_strict_command_only is True
+
+
 def test_reflect_skip_on_clean_fast_done(tmp_path):
     import asyncio, json
     from skydive_agent.actions.executor import DryRunExecutor
@@ -182,3 +207,170 @@ def test_reflect_slow_tool_repeat_loop_guard(tmp_path):
     res, calls = asyncio.run(_run())
     assert res["status"] == "stalled"
     assert calls["bash"] == 2  # third identical run_bash is blocked by the loop guard
+
+
+def test_reflect_hard_cap_stops_task(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from skydive_agent.actions.executor import DryRunExecutor
+    from skydive_agent.agent.runtime import SkyDiveRuntime
+    from skydive_agent.audio.asr import MockASR
+    from skydive_agent.config import AppConfig
+    from skydive_agent.context.history_store import HistoryStore
+    from skydive_agent.types import ReflectionDecision
+
+    class _EscLLM:
+        def __init__(self): self.last_usage = {}; self.last_ttft_ms = 1.0
+        async def stream_fast_action(self, messages): yield 'escalate "step"\n'
+        async def reflect_low_thinking(self, messages): raise AssertionError("unused")
+        async def aclose(self): return None
+
+    async def _run():
+        cfg = AppConfig(); cfg.context.runs_dir = str(tmp_path); cfg.agent.dry_run = True
+        cfg.agent.max_steps_per_task = 20; cfg.agent.max_reflect_calls_per_task = 3
+        rt = SkyDiveRuntime(cfg, llm=_EscLLM(), asr=MockASR("hi"), executor=DryRunExecutor(), history=HistoryStore(tmp_path, session_id="cap"))
+        calls = {"n": 0}
+        async def fake_eval(**kw):
+            calls["n"] += 1
+            return SimpleNamespace(
+                decision=ReflectionDecision(task_completed=False, should_continue=True, next_action_plan=f"click {calls['n']} 1"),
+                elapsed_ms=1.0, usage={}, reasoning_content="", evicted_before_call=False,
+            )
+        rt.reflector.evaluate = fake_eval
+        res = await rt.submit_text("loop", source="text", wait=True)
+        return res, calls
+
+    res, calls = asyncio.run(_run())
+    assert res["status"] == "stalled"
+    assert calls["n"] == 3
+
+
+def _zoom_test_frame(w=1024, h=660):
+    import io
+    from PIL import Image, ImageDraw
+    from skydive_agent.types import ScreenFrame
+    im = Image.new("RGB", (w, h), (240, 242, 248)); d = ImageDraw.Draw(im)
+    d.rectangle([420, 360, 600, 430], outline=(80, 80, 80), width=2)
+    d.text((470, 390), "WeCom", fill=(20, 20, 20))
+    buf = io.BytesIO(); im.save(buf, format="JPEG", quality=70)
+    return ScreenFrame(jpeg_bytes=buf.getvalue(), width=w, height=h, seq=1, ts=1.0, mime_type="image/jpeg")
+
+
+def test_make_click_zoom_frame_crop_and_mapping_note(tmp_path):
+    from skydive_agent.actions.executor import DryRunExecutor
+    from skydive_agent.agent.runtime import SkyDiveRuntime
+    from skydive_agent.audio.asr import MockASR
+    from skydive_agent.config import AppConfig
+    from skydive_agent.context.history_store import HistoryStore
+
+    cfg = AppConfig(); cfg.context.runs_dir = str(tmp_path); cfg.agent.dry_run = True
+    rt = SkyDiveRuntime(cfg, llm=object(), asr=MockASR("hi"), executor=DryRunExecutor(), history=HistoryStore(tmp_path, session_id="z"))
+    frame = _zoom_test_frame()
+    zoom, note = rt._make_click_zoom_frame(frame, 497, 410, None)
+    assert zoom is not None and note
+    assert "ZOOM ASSIST" in note and "full_x =" in note and "1024x660" in note
+    assert zoom.width <= 640 and zoom.height <= 640 and zoom.width >= 300
+    from PIL import Image
+    import io
+    im = Image.open(io.BytesIO(zoom.jpeg_bytes)); assert im.size == (zoom.width, zoom.height)
+
+
+def test_click_miss_injects_zoom_crop_into_next_prompt(tmp_path):
+    import asyncio, json, time
+    from skydive_agent.actions.executor import DryRunExecutor
+    from skydive_agent.agent.runtime import SkyDiveRuntime
+    from skydive_agent.audio.asr import MockASR
+    from skydive_agent.config import AppConfig
+    from skydive_agent.context.history_store import HistoryStore
+    from skydive_agent.llm.client import LLMCallResult
+    from skydive_agent.types import ScreenFrame
+
+    raw = _zoom_test_frame()
+    seq = {"n": 0}
+
+    def provider(_seq):
+        seq["n"] += 1
+        return ScreenFrame(jpeg_bytes=raw.jpeg_bytes, width=raw.width, height=raw.height, seq=seq["n"], ts=time.time(), mime_type="image/jpeg")
+
+    class _LLM:
+        def __init__(self): self.last_usage = {}; self.last_ttft_ms = 5.0; self.calls = []; self.n = 0
+        async def stream_fast_action(self, messages):
+            self.calls.append(messages)
+            self.n += 1
+            if self.n == 1:
+                yield 'click 497 410 left\n'
+            else:
+                yield 'say "done"\ndone "ok"\n'
+        async def reflect_low_thinking(self, messages):
+            return LLMCallResult(content=json.dumps({"task_completed": True, "should_continue": False, "next_action_plan": ""}), reasoning_content="", elapsed_ms=1.0, usage={})
+        async def aclose(self): return None
+
+    async def _run():
+        cfg = AppConfig(); cfg.context.runs_dir = str(tmp_path); cfg.agent.dry_run = True
+        cfg.agent.auto_capture_screen = False; cfg.agent.post_action_settle_ms = 0
+        cfg.agent.watch_max_edge = 1024; cfg.agent.jpeg_quality = 55
+        llm = _LLM()
+        rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR("hi"), executor=DryRunExecutor(),
+                            history=HistoryStore(tmp_path, session_id="z2"), frame_provider=provider)
+        res = await rt.submit_text("click it", source="text", wait=True)
+        return res, llm
+
+    res, llm = asyncio.run(_run())
+    assert res["status"] == "completed"
+    assert len(llm.calls) >= 2
+    msgs = llm.calls[1]
+    users = [m for m in msgs if m["role"] == "user"]
+    parts = users[-1]["content"]
+    imgs = [p for p in parts if isinstance(p, dict) and p.get("type") == "image_url"]
+    text = " ".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text")
+    assert len(imgs) == 2  # full screenshot + zoom crop
+    assert "ZOOM ASSIST" in text
+
+
+def test_zoom_retry_suppresses_cycle_reflect_once(tmp_path):
+    import asyncio, json, time
+    from skydive_agent.actions.executor import DryRunExecutor
+    from skydive_agent.agent.runtime import SkyDiveRuntime
+    from skydive_agent.audio.asr import MockASR
+    from skydive_agent.config import AppConfig
+    from skydive_agent.context.history_store import HistoryStore
+    from skydive_agent.llm.client import LLMCallResult
+    from skydive_agent.types import ScreenFrame
+
+    raw = _zoom_test_frame()
+    seq = {"n": 0}
+    def provider(_s):
+        seq["n"] += 1
+        return ScreenFrame(jpeg_bytes=raw.jpeg_bytes, width=raw.width, height=raw.height, seq=seq["n"], ts=time.time(), mime_type="image/jpeg")
+
+    class _LLM:
+        def __init__(self): self.last_usage = {}; self.last_ttft_ms = 1.0; self.fast_calls = 0; self.reflect_calls = 0
+        async def stream_fast_action(self, messages):
+            self.fast_calls += 1
+            if self.fast_calls <= 2:
+                yield "click 500 400 left\n"   # same missed click twice -> cycle
+            else:
+                yield 'say "done"\ndone "ok"\n'
+        async def reflect_low_thinking(self, messages):
+            self.reflect_calls += 1
+            return LLMCallResult(content=json.dumps({"task_completed": True, "should_continue": False, "next_action_plan": ""}), reasoning_content="", elapsed_ms=1.0, usage={})
+        async def aclose(self): return None
+
+    async def _run(flag: bool):
+        import shutil
+        d = tmp_path / ("on" if flag else "off"); d.mkdir()
+        cfg = AppConfig(); cfg.context.runs_dir = str(d); cfg.agent.dry_run = True
+        cfg.agent.auto_capture_screen = False; cfg.agent.post_action_settle_ms = 0
+        cfg.agent.watch_max_edge = 1024; cfg.agent.jpeg_quality = 55
+        cfg.agent.zoom_retry_before_reflect = flag
+        llm = _LLM()
+        rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR("hi"), executor=DryRunExecutor(),
+                            history=HistoryStore(d, session_id="zr"), frame_provider=provider)
+        res = await rt.submit_text("click small target", source="text", wait=True)
+        return res, llm
+
+    res_on, llm_on = asyncio.run(_run(True))
+    assert res_on["status"] == "completed"
+    assert llm_on.fast_calls == 3          # 2 missed clicks + 1 zoom-assisted retry
+    res_off, llm_off = asyncio.run(_run(False))
+    assert llm_off.fast_calls == 2         # without grace, cycle goes to reflect after 2nd miss

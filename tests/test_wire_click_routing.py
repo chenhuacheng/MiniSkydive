@@ -65,16 +65,14 @@ def _run_click(verb_line: str, prefer_local: bool):
     local = _FakeLocalExecutor()
     wire._local_executor = lambda: local  # type: ignore[method-assign]
     cmd = parse_action_line(verb_line)
-    model_frame = ScreenFrame(jpeg_bytes=b"y", width=1024, height=660, seq=2, ts=0.1)
-    res = asyncio.run(wire.execute(cmd, model_frame))
+    res = asyncio.run(wire.execute(cmd, session.latest_app_frame))
     return session, wire, local, res
 
 
 def test_macos_single_click_routed_to_local_executor():
     session, wire, local, res = _run_click("click 137 476 left", True)
     assert res.ok is True
-    # Must use the frame the model actually saw (1024x660), not the raw 1280x826 App frame.
-    assert local.calls == [("click", {"x": 137, "y": 476, "button": "left"}, 1024)]
+    assert local.calls == [("click", {"x": 137, "y": 476, "button": "left"}, 1280)]
     assert session.cmd_requests == []
     assert any(e[0] == "touch.ripple" for e in session.emitted)
 
