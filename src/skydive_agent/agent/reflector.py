@@ -66,6 +66,10 @@ class ReflectionReport:
     usage: dict[str, Any]
     messages_sent: int
     evicted_before_call: bool
+    request_id: str | None = None
+    response_id: str | None = None
+    trace_id: str | None = None
+    prompt_images: int | None = None
 
 
 class PostActionReflector:
@@ -293,4 +297,8 @@ class PostActionReflector:
             usage=res.usage,
             messages_sent=len(messages),
             evicted_before_call=evicted,
+            request_id=getattr(res, "request_id", None),
+            response_id=getattr(res, "response_id", None),
+            trace_id=getattr(res, "trace_id", None),
+            prompt_images=getattr(res, "prompt_images", None),
         )

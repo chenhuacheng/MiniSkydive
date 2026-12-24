@@ -37,6 +37,38 @@ def _ensure_loopback_no_proxy() -> None:
             os.environ[key] = ",".join(items)
 
 
+def _count_prompt_images(messages: list[dict[str, Any]]) -> int:
+    """Count image parts in a chat-completions message list (for per-request telemetry)."""
+    n = 0
+    for m in messages or []:
+        content = m.get("content") if isinstance(m, dict) else None
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image"):
+                    n += 1
+    return n
+
+
+def _request_id_from_headers(headers: Any) -> tuple[str | None, str | None]:
+    """Extract gateway request/trace ids.
+
+    tokenlink: x-request-id / x-trace-id; DeepSeek: x-ds-request-id / x-ds-trace-id;
+    other OpenAI-compatible gateways: request-id / trace-id.
+    """
+    try:
+        rid = (
+            headers.get("x-request-id")
+            or headers.get("x-ds-request-id")
+            or headers.get("request-id")
+            or headers.get("x-trace-id")
+            or headers.get("x-ds-trace-id")
+        )
+        tid = headers.get("x-trace-id") or headers.get("x-ds-trace-id") or headers.get("trace-id")
+    except Exception:
+        return None, None
+    return (str(rid).strip() or None if rid else None), (str(tid).strip() or None if tid else None)
+
+
 @dataclass
 class LLMCallResult:
     content: str
@@ -44,11 +76,20 @@ class LLMCallResult:
     elapsed_ms: float = 0.0
     ttft_ms: float | None = None
     usage: dict[str, Any] = field(default_factory=dict)
+    request_id: str | None = None
+    response_id: str | None = None
+    trace_id: str | None = None
+    prompt_images: int | None = None
 
 
 class DualModeLLM(Protocol):
     last_usage: dict[str, Any]
     last_ttft_ms: float | None
+    last_request_id: str | None
+    last_response_id: str | None
+    last_trace_id: str | None
+    last_llm_ms: float | None
+    last_prompt_images: int | None
 
     def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]: ...
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult: ...
@@ -86,6 +127,13 @@ class UnifiedDualModeLLM:
             )
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
+        # Per-request telemetry for the most recent fast-action call (not persisted by the LLM client
+        # itself; the runtime copies these into events.jsonl / history.txt via HistoryStore.log_actions).
+        self.last_request_id: str | None = None      # gateway request id (tokenlink: x-request-id)
+        self.last_response_id: str | None = None     # completion body id (ev["id"] / chatcmpl-...)
+        self.last_trace_id: str | None = None        # gateway trace id (tokenlink: x-trace-id)
+        self.last_llm_ms: float | None = None        # wall time of the whole streaming call
+        self.last_prompt_images: int | None = None   # image parts sent in the prompt
         self._dedup_checked: bool = False
         self._dedup_enabled: bool = False
         self._uploaded_img_keys: set[str] = set()
@@ -237,6 +285,14 @@ class UnifiedDualModeLLM:
         await self._ensure_dedup_probe()
         self.last_usage = {}
         self.last_ttft_ms = None
+        self.last_request_id = None
+        self.last_response_id = None
+        self.last_trace_id = None
+        self.last_llm_ms = None
+        try:
+            self.last_prompt_images = _count_prompt_images(messages)
+        except Exception:
+            self.last_prompt_images = None
         t0 = time.perf_counter()
 
         force_keys: set[str] | None = None
@@ -261,6 +317,7 @@ class UnifiedDualModeLLM:
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
                         raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
+                    self.last_request_id, self.last_trace_id = _request_id_from_headers(resp.headers)
                     self._uploaded_img_keys.update(newly_sent)
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -279,6 +336,8 @@ class UnifiedDualModeLLM:
                         if ev.get("error") is not None:
                             # Normal stream completion would flush a potentially truncated action.
                             raise RuntimeError("Fast action LLM stream error")
+                        if ev.get("id") and self.last_response_id is None:
+                            self.last_response_id = str(ev["id"])
                         if isinstance(ev.get("usage"), dict):
                             self.last_usage = ev["usage"]
                         choices = ev.get("choices") or []
@@ -291,6 +350,7 @@ class UnifiedDualModeLLM:
                                 self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
                             yielded_any = True
                             yield content
+                    self.last_llm_ms = (time.perf_counter() - t0) * 1000.0
                     break
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
                 if not yielded_any and self._activate_fallback(type(exc).__name__):
@@ -339,7 +399,9 @@ class UnifiedDualModeLLM:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if resp.status_code >= 400:
             raise RuntimeError(f"Reflection LLM HTTP {resp.status_code}: {resp.text[:300]}")
+        req_id, trace_id = _request_id_from_headers(resp.headers)
         data = resp.json()
+        resp_id = str(data.get("id")) if data.get("id") else None
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         self.last_usage = usage
         choices = data.get("choices") or []
@@ -365,15 +427,29 @@ class UnifiedDualModeLLM:
             rescue_payload["response_format"] = {"type": "json_object"}
             r2 = await self._client.post(self._endpoint(), headers=self._headers(), json=rescue_payload)
             if r2.status_code < 400:
-                c2 = r2.json().get("choices") or []
+                r2_req, r2_trace = _request_id_from_headers(r2.headers)
+                if r2_req:
+                    req_id, trace_id = r2_req, (r2_trace or trace_id)
+                r2_data = r2.json()
+                if r2_data.get("id"):
+                    resp_id = str(r2_data.get("id"))
+                c2 = r2_data.get("choices") or []
                 m2 = c2[0].get("message") if c2 else {}
                 content = (m2.get("content") or "").strip() if isinstance(m2, dict) else ""
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        try:
+            prompt_images = _count_prompt_images(messages)
+        except Exception:
+            prompt_images = None
         return LLMCallResult(
             content=content,
             reasoning_content=reasoning,
             elapsed_ms=elapsed_ms,
             usage=usage,
+            request_id=req_id,
+            response_id=resp_id,
+            trace_id=trace_id,
+            prompt_images=prompt_images,
         )
 
     async def prefill_cache(self, messages: list[dict[str, Any]]) -> float:

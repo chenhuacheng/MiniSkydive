@@ -375,6 +375,16 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             cfg.agent.max_wait_ms = int(v.strip())
         except ValueError:
             pass
+    if v := os.environ.get("SKYDIVE_MAX_STEPS"):
+        try:
+            cfg.agent.max_steps_per_task = int(v.strip())
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_FAST_BURST"):
+        try:
+            cfg.agent.fast_burst_max_steps = int(v.strip())
+        except ValueError:
+            pass
     if v := os.environ.get("SKYDIVE_POST_ACTION_SETTLE_MS"):
         try:
             cfg.agent.post_action_settle_ms = int(v.strip())

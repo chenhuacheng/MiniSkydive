@@ -22,9 +22,9 @@ reserve_output_tokens = 4096
 # Pure append-only until crossing threshold -> 100% KV-cache prefix hit!
 # Once full (or right after model finishes outputting above 85%), compact older history into a summary,
 # retain recent fast/slow history tail, and immediately warm-prefill the fresh prefix in GPU KV cache.
-evict_high_ratio = 0.90
+evict_high_ratio = 0.95
 rollover_idle_ratio = 0.85
-evict_target_ratio = 0.50
+evict_target_ratio = 0.75
 pin_prefix_tokens = 0
 keep_initial_frame = false
 compact_evicted_summary = true
@@ -72,7 +72,7 @@ active_stream_min_interval_s = 0.12
 active_stream_min_change_ratio = 0.012
 think_frame_interval_ms = 220
 watch_max_edge = 1280
-jpeg_quality = 60
+jpeg_quality = 88
 # Streaming partial-speech speculative early action (start safe prep before user finishes speaking)
 early_action_on_partial = true
 early_action_min_chars = 3

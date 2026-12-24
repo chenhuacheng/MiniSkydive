@@ -46,7 +46,7 @@ _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
 _FAST_OUTPUT = (
-    "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
+    "Emit exactly one GUI command, or stream a sequence of in-app canvas `stroke` lines or screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
 _FAST_STRICT_OUTPUT = (
@@ -76,6 +76,130 @@ def clamp_wait_ms(raw_ms: Any, max_wait_ms: int = 5000) -> int:
         ms = 500
     cap = max(50, int(max_wait_ms if max_wait_ms is not None else 5000))
     return max(50, min(ms, cap))
+
+
+_DRAWING_GOAL_KEYWORDS = (
+    "画一", "画个", "画只", "画条", "画张", "画画", "画图", "绘画", "绘制", "涂鸦",
+    "作图", "描图", "线稿", "素描", "写生", "draw", "paint", "sketch", "krita",
+    "illustrat", "gimp", "canvas",
+)
+
+
+def _is_drawing_goal(goal: str | None) -> bool:
+    g = (goal or "").lower()
+    return any(k in g for k in _DRAWING_GOAL_KEYWORDS)
+
+
+def _detect_canvas_bbox(frame: Any) -> tuple[int, int, int, int] | None:
+    """Best-effort canvas detection: bounding box of the largest connected near-white region.
+
+    Using a connected component (instead of the largest pure-white rectangle) keeps the full canvas
+    bbox stable even after pen strokes split the white area.
+    """
+    try:
+        import numpy as np
+        from collections import deque
+        with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
+            im = im.convert("RGB")
+            W, H = im.size
+            ds = 4
+            nw, nh = max(1, W // ds), max(1, H // ds)
+            small = np.asarray(im.resize((nw, nh))).astype(int)
+        mask = (small.min(axis=2) >= 235) & ((small.max(axis=2) - small.min(axis=2)) <= 18)
+        ml = mask.tolist()
+        seen = [[False] * nw for _ in range(nh)]
+        best = (0, 0, 0, 0, 0)  # count, x0, y0, x1, y1
+        for y in range(nh):
+            row = ml[y]
+            srow = seen[y]
+            for x in range(nw):
+                if row[x] and not srow[x]:
+                    q = deque([(y, x)])
+                    srow[x] = True
+                    n = 0
+                    x0 = x1 = x
+                    y0 = y1 = y
+                    while q:
+                        cy, cx = q.popleft()
+                        n += 1
+                        if cx < x0:
+                            x0 = cx
+                        elif cx > x1:
+                            x1 = cx
+                        if cy < y0:
+                            y0 = cy
+                        elif cy > y1:
+                            y1 = cy
+                        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                            ny, nx = cy + dy, cx + dx
+                            if 0 <= ny < nh and 0 <= nx < nw and ml[ny][nx] and not seen[ny][nx]:
+                                seen[ny][nx] = True
+                                q.append((ny, nx))
+                    if n > best[0]:
+                        best = (n, x0, y0, x1, y1)
+        n, bx0, by0, bx1, by1 = best
+        if n <= 0:
+            return None
+        x0, y0 = int(bx0 * W / nw), int(by0 * H / nh)
+        x1, y1 = int((bx1 + 1) * W / nw), int((by1 + 1) * H / nh)
+        w, h = x1 - x0, y1 - y0
+        if n * ds * ds < 0.04 * W * H or w < 0.15 * W or h < 0.15 * H:
+            return None
+        return (x0, y0, x1, y1)
+    except Exception:
+        return None
+
+
+def _action_points(cmd: Any) -> list[tuple[float, float]]:
+    verb = str(getattr(cmd, "verb", "")).lower()
+    a = getattr(cmd, "args", {}) or {}
+    pts: list[tuple[float, float]] = []
+    if verb in ("click", "double_click", "right_click", "move", "scroll"):
+        if "x" in a and "y" in a:
+            pts.append((float(a["x"]), float(a["y"])))
+    elif verb == "drag":
+        for kx, ky in (("x1", "y1"), ("x2", "y2")):
+            if kx in a and ky in a:
+                pts.append((float(a[kx]), float(a[ky])))
+    elif verb == "stroke":
+        for p in (a.get("points") or []):
+            try:
+                pts.append((float(p[0]), float(p[1])))
+            except Exception:
+                continue
+    return pts
+
+
+def _bounds_error_for_action(
+    cmd: Any,
+    frame: Any,
+    *,
+    canvas: tuple[int, int, int, int] | None = None,
+) -> str | None:
+    """Reject mouse commands whose coordinates leave the screenshot (or a detected canvas for strokes)."""
+    if frame is None or getattr(frame, "width", 0) <= 0 or getattr(frame, "height", 0) <= 0:
+        return None
+    W, H = int(frame.width), int(frame.height)
+    pts = _action_points(cmd)
+    if not pts:
+        return None
+    for x, y in pts:
+        if x < 0 or y < 0 or x > W or y > H:
+            return (
+                f"out_of_bounds: ({x:.0f}, {y:.0f}) is outside the screenshot {W}x{H} "
+                f"(valid X 0..{W - 1}, Y 0..{H - 1}). Re-emit with coordinates inside the screenshot."
+            )
+    verb = str(getattr(cmd, "verb", "")).lower()
+    if verb == "stroke" and canvas is not None:
+        cx0, cy0, cx1, cy1 = canvas
+        for x, y in pts:
+            if not (cx0 - 8 <= x <= cx1 + 8 and cy0 - 8 <= y <= cy1 + 8):
+                return (
+                    f"out_of_canvas: ({x:.0f}, {y:.0f}) is outside the detected drawing canvas "
+                    f"x={cx0}..{cx1}, y={cy0}..{cy1} (inside screenshot {W}x{H}). "
+                    "Keep every stroke point inside the canvas area (shift or scale the shape into range)."
+                )
+    return None
 
 
 def _click_no_change_message(
@@ -284,6 +408,45 @@ class SkyDiveRuntime:
         except Exception:
             return frame, pt
 
+    def _drawing_canvas_hint(self, frame: ScreenFrame | None, goal: str) -> tuple[str, tuple[int, int, int, int] | None]:
+        """For drawing goals, detect the canvas rect in the screenshot and return a prompt hint."""
+        if frame is None or not _is_drawing_goal(goal):
+            return "", None
+        cache = getattr(self, "_canvas_bbox_cache", None)
+        if cache is None:
+            cache = {}
+            self._canvas_bbox_cache = cache
+        if frame.seq in cache:
+            bbox = cache[frame.seq]
+        else:
+            bbox = _detect_canvas_bbox(frame)
+            cache[frame.seq] = bbox
+            if len(cache) > 32:
+                for k in list(cache)[:-16]:
+                    cache.pop(k, None)
+        if not bbox:
+            return "", None
+        # Sticky per-task canvas: keep the largest bbox seen so far (a shrinking detection is noise).
+        stable = getattr(self, "_stable_canvas_bbox", None)
+        if stable is None:
+            self._stable_canvas_bbox = bbox
+        else:
+            sa = (stable[2] - stable[0]) * (stable[3] - stable[1])
+            ba = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+            if ba >= sa:
+                self._stable_canvas_bbox = bbox
+            else:
+                bbox = stable
+        x0, y0, x1, y1 = bbox
+        note = (
+            f"Drawing canvas detected: the drawing surface occupies x={x0}..{x1}, y={y0}..{y1} "
+            f"({x1 - x0}x{y1 - y0} px) inside this {frame.width}x{frame.height} screenshot. "
+            "Keep every stroke/drag point inside this area; draw ONE shape part per `stroke` "
+            "(multiple strokes of a few points each), not the whole picture as one giant polyline; "
+            "check the post-stroke screenshot and stop/fix early if it looks wrong.\n"
+        )
+        return note, bbox
+
     def _fast_output_instruction(self) -> str:
         hint = _CHAIN_HINT if getattr(self.cfg.agent, "allow_safe_command_chaining", False) else ""
         strict = ""
@@ -292,6 +455,43 @@ class SkyDiveRuntime:
             if any(m in model_name for m in _FAST_STRICT_OUTPUT_MODEL_MARKERS):
                 strict = _FAST_STRICT_OUTPUT
         return _FAST_OUTPUT + strict + hint
+
+    @staticmethod
+    def _usage_meta(usage: Any) -> dict[str, Any]:
+        usage = usage if isinstance(usage, dict) else {}
+        details = usage.get("prompt_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else usage.get("prompt_cache_hit_tokens")
+        return {
+            "prompt_tokens": usage.get("prompt_tokens"),
+            "cached_tokens": cached,
+            "completion_tokens": usage.get("completion_tokens"),
+        }
+
+    def _fast_llm_meta(self) -> dict[str, Any]:
+        """Per-request telemetry of the latest fast call: request/response ids, usage, image count, LLM wall ms."""
+        llm = self.llm
+        meta: dict[str, Any] = {
+            "request_id": getattr(llm, "last_request_id", None),
+            "response_id": getattr(llm, "last_response_id", None),
+            "trace_id": getattr(llm, "last_trace_id", None),
+            "prompt_images": getattr(llm, "last_prompt_images", None),
+        }
+        meta.update(self._usage_meta(getattr(llm, "last_usage", None)))
+        llm_ms = getattr(llm, "last_llm_ms", None)
+        meta["llm_ms"] = round(float(llm_ms), 1) if isinstance(llm_ms, (int, float)) and not isinstance(llm_ms, bool) else None
+        return meta
+
+    def _reflect_llm_meta(self, report: Any) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "request_id": getattr(report, "request_id", None),
+            "response_id": getattr(report, "response_id", None),
+            "trace_id": getattr(report, "trace_id", None),
+            "prompt_images": getattr(report, "prompt_images", None),
+        }
+        meta.update(self._usage_meta(getattr(report, "usage", None)))
+        elapsed = getattr(report, "elapsed_ms", None)
+        meta["llm_ms"] = round(float(elapsed), 1) if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) else None
+        return meta
 
     def _make_click_zoom_frame(
         self,
@@ -1009,6 +1209,8 @@ class SkyDiveRuntime:
         change_ratio: float = 0.0,
         early_partial: bool = False,
     ) -> dict[str, Any]:
+        self._stable_canvas_bbox = None
+        self._current_canvas_bbox = None
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
         instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
@@ -1297,6 +1499,10 @@ class SkyDiveRuntime:
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
+                _canvas_note, _canvas_bbox = self._drawing_canvas_hint(latest_attached or self._latest_frame, goal)
+                self._current_canvas_bbox = _canvas_bbox
+                if _canvas_note:
+                    fast_user_text = fast_user_text + "\n" + _canvas_note
                 turn_extra_frames = list(attach_extra_frames or [])
                 if zoom_frame_turn is not None and zoom_note_turn:
                     turn_extra_frames.append(zoom_frame_turn)
@@ -1387,7 +1593,21 @@ class SkyDiveRuntime:
                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
                             )
                         else:
-                            res = await self.executor.execute(cmd, self._latest_frame)
+                            _bound_err = _bounds_error_for_action(
+                                cmd,
+                                self._latest_frame,
+                                canvas=getattr(self, "_current_canvas_bbox", None),
+                            )
+                            if _bound_err:
+                                res = ActionResult(
+                                    command=cmd,
+                                    ok=False,
+                                    error=_bound_err,
+                                    elapsed_ms=0.0,
+                                    simulated=True,
+                                )
+                            else:
+                                res = await self.executor.execute(cmd, self._latest_frame)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
@@ -1420,7 +1640,13 @@ class SkyDiveRuntime:
                         if executed_lines
                         else "# interrupted by user before any action executed"
                     )
-                    self.history.log_actions(step, partial_reply, step_results, ttft_ms=self.llm.last_ttft_ms)
+                    self.history.log_actions(
+                        step,
+                        partial_reply,
+                        step_results,
+                        ttft_ms=self.llm.last_ttft_ms,
+                        llm_meta=self._fast_llm_meta(),
+                    )
                     if not ephemeral_probe or executed_lines:
                         if ephemeral_probe:
                             _commit_ephemeral_user()
@@ -1435,7 +1661,13 @@ class SkyDiveRuntime:
                 ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
-                self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
+                self.history.log_actions(
+                    step,
+                    raw_action_text,
+                    step_results,
+                    ttft_ms=ttft_ms,
+                    llm_meta=None if (instant_clear and step == 1) else self._fast_llm_meta(),
+                )
 
                 # Early partial-speech speculative step: execute at most 1 safe prep action,
                 # capture the updated post-action frame, and return immediately without slow reflection.
@@ -1837,6 +2069,7 @@ class SkyDiveRuntime:
                         decision,
                         elapsed_ms=report.elapsed_ms,
                         reasoning_preview=report.reasoning_content,
+                        llm_meta=self._reflect_llm_meta(report),
                     )
 
                     # Slow-model tool loop: supports BOTH interval history recall (actions + screenshots)
@@ -1935,6 +2168,7 @@ class SkyDiveRuntime:
                             decision,
                             elapsed_ms=report.elapsed_ms,
                             reasoning_preview=report.reasoning_content,
+                            llm_meta=self._reflect_llm_meta(report),
                         )
                 finally:
                     think_stop.set()

@@ -274,6 +274,12 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                 args["button"] = rest[2].lower()
             return ActionCommand(verb=verb, args=args, raw=line)
         if verb == "drag" and len(rest) >= 4:
+            nums = [p for tok in rest for p in re.split(r"[,;]+", tok) if p.strip().strip("()[]")]
+            if len(nums) >= 6 and len(nums) % 2 == 0:
+                # Models often emit multi-point `drag` for a curved outline, but `drag`
+                # executes only the first two points; promote to a smooth `stroke`.
+                pts = [list(_parse_xy(nums[i], nums[i + 1])) for i in range(0, len(nums), 2)]
+                return ActionCommand(verb="stroke", args={"points": pts}, raw=line)
             x1, y1 = _parse_xy(rest[0], rest[1])
             x2, y2 = _parse_xy(rest[2], rest[3])
             return ActionCommand(

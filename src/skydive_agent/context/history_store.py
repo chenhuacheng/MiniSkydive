@@ -365,9 +365,42 @@ class HistoryStore:
         self._append_line(f"[{format_ts(ts)}] [USER:{source}] {text}")
         self._append_event("user_input", ts=ts, source=source, text=text)
 
-    def log_actions(self, step: int, raw_lines: str, results: list[ActionResult], *, ttft_ms: float | None = None) -> None:
+    @staticmethod
+    def _fmt_llm_meta(meta: dict[str, Any]) -> str:
+        """Render per-request LLM telemetry (request id, usage, image count, duration) compactly."""
+        if not meta:
+            return ""
+        parts: list[str] = []
+        if meta.get("request_id"):
+            parts.append(f"req={meta['request_id']}")
+        if meta.get("response_id"):
+            parts.append(f"resp={meta['response_id']}")
+        if meta.get("trace_id") and meta.get("trace_id") != meta.get("request_id"):
+            parts.append(f"trace={meta['trace_id']}")
+        if meta.get("prompt_images") is not None:
+            parts.append(f"imgs={meta['prompt_images']}")
+        if meta.get("prompt_tokens") is not None:
+            parts.append(f"pt={meta['prompt_tokens']}")
+            if meta.get("cached_tokens") is not None:
+                parts.append(f"cached={meta['cached_tokens']}")
+        if meta.get("completion_tokens") is not None:
+            parts.append(f"ct={meta['completion_tokens']}")
+        if meta.get("llm_ms") is not None:
+            parts.append(f"llm_ms={meta['llm_ms']}")
+        return (" " + " ".join(parts)) if parts else ""
+
+    def log_actions(
+        self,
+        step: int,
+        raw_lines: str,
+        results: list[ActionResult],
+        *,
+        ttft_ms: float | None = None,
+        llm_meta: dict[str, Any] | None = None,
+    ) -> None:
+        meta = {k: v for k, v in (llm_meta or {}).items() if v is not None and v != ""}
         ttft = f" ttft={ttft_ms:.1f}ms" if ttft_ms is not None else ""
-        self._append_line(f"[{format_ts()}] [FAST_ACTION step={step}{ttft}]")
+        self._append_line(f"[{format_ts()}] [FAST_ACTION step={step}{ttft}{self._fmt_llm_meta(meta)}]")
         for r in results:
             status = "OK" if r.ok else f"ERR({r.error})"
             sim = " [dry-run]" if r.simulated else ""
@@ -380,6 +413,7 @@ class HistoryStore:
             ttft_ms=round(ttft_ms, 1) if ttft_ms is not None else None,
             raw=raw_lines.strip(),
             results=[r.to_dict() for r in results],
+            **meta,
         )
 
     def log_reflection(
@@ -389,9 +423,13 @@ class HistoryStore:
         *,
         elapsed_ms: float,
         reasoning_preview: str = "",
+        llm_meta: dict[str, Any] | None = None,
     ) -> None:
+        meta = {k: v for k, v in (llm_meta or {}).items() if v is not None and v != ""}
         payload = json.dumps(decision.model_dump(), ensure_ascii=False)
-        self._append_line(f"[{format_ts()}] [LOW_THINK_REFLECT step={step} {elapsed_ms:.1f}ms] {payload}")
+        self._append_line(
+            f"[{format_ts()}] [LOW_THINK_REFLECT step={step} {elapsed_ms:.1f}ms{self._fmt_llm_meta(meta)}] {payload}"
+        )
         if reasoning_preview:
             compact = reasoning_preview.replace("\n", " ").strip()[:240]
             self._append_line(f"  - low_think_summary: {compact}")
@@ -400,6 +438,7 @@ class HistoryStore:
             step=step,
             elapsed_ms=round(elapsed_ms, 1),
             decision=decision.model_dump(),
+            **meta,
         )
 
     def log_eviction(self, dropped: int, kept: int, est_tokens: int) -> None:

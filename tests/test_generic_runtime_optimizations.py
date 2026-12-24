@@ -82,6 +82,20 @@ def test_generic_speed_env_overrides(tmp_path, monkeypatch):
     assert c.agent.post_action_settle_ms == 100
 
 
+def test_step_budget_env_overrides(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("SKYDIVE_MAX_STEPS", raising=False)
+    monkeypatch.delenv("SKYDIVE_FAST_BURST", raising=False)
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("[agent]\nmax_steps_per_task = 36\nfast_burst_max_steps = 12\n", encoding="utf-8")
+    d = load_config(cfg_path)
+    assert d.agent.max_steps_per_task == 36 and d.agent.fast_burst_max_steps == 12
+    monkeypatch.setenv("SKYDIVE_MAX_STEPS", "72")
+    monkeypatch.setenv("SKYDIVE_FAST_BURST", "24")
+    c = load_config(cfg_path)
+    assert c.agent.max_steps_per_task == 72 and c.agent.fast_burst_max_steps == 24
+
+
 def test_fast_output_chain_hint_toggle():
     from skydive_agent.agent.runtime import SkyDiveRuntime
     from skydive_agent.config import AppConfig
@@ -374,3 +388,56 @@ def test_zoom_retry_suppresses_cycle_reflect_once(tmp_path):
     assert llm_on.fast_calls == 3          # 2 missed clicks + 1 zoom-assisted retry
     res_off, llm_off = asyncio.run(_run(False))
     assert llm_off.fast_calls == 2         # without grace, cycle goes to reflect after 2nd miss
+
+
+def test_canvas_detection_and_bounds_validation():
+    import io
+    from PIL import Image
+    from skydive_agent.agent.runtime import _bounds_error_for_action, _detect_canvas_bbox, _is_drawing_goal
+    from skydive_agent.types import ScreenFrame
+
+    im = Image.new("RGB", (1280, 826), (120, 120, 125))
+    for x in range(310, 810):
+        for y in range(80, 760):
+            im.putpixel((x, y), (255, 255, 255))
+    buf = io.BytesIO(); im.save(buf, format="JPEG", quality=80)
+    fr = ScreenFrame(jpeg_bytes=buf.getvalue(), width=1280, height=826, seq=1, ts=0.0)
+    bbox = _detect_canvas_bbox(fr)
+    assert bbox is not None
+    x0, y0, x1, y1 = bbox
+    assert 300 <= x0 <= 320 and 70 <= y0 <= 90 and 800 <= x1 <= 820 and 750 <= y1 <= 770
+
+    err = _bounds_error_for_action(parse_action_line("stroke 520 180 1360 970"), fr, canvas=bbox)
+    assert err and "out_of_bounds" in err
+    err2 = _bounds_error_for_action(parse_action_line("stroke 100 100 200 200"), fr, canvas=bbox)
+    assert err2 and "out_of_canvas" in err2
+    assert _bounds_error_for_action(parse_action_line("stroke 400 300 500 400 600 500"), fr, canvas=bbox) is None
+    assert _bounds_error_for_action(parse_action_line("click 400 300"), fr, canvas=bbox) is None
+    assert _bounds_error_for_action(parse_action_line("click 1500 900"), fr, canvas=bbox) is not None
+
+    assert _is_drawing_goal("画一个小猫的写实轮廓吧") and _is_drawing_goal("draw a cat")
+    assert not _is_drawing_goal("打开google浏览器，进入doc.qq.com，通过企业微信帐号登录")
+
+
+def test_canvas_detection_survives_pen_strokes():
+    import io
+    from PIL import Image, ImageDraw
+    from skydive_agent.agent.runtime import _detect_canvas_bbox
+    from skydive_agent.types import ScreenFrame
+
+    def _frame(im):
+        buf = io.BytesIO(); im.save(buf, format="JPEG", quality=85)
+        return ScreenFrame(jpeg_bytes=buf.getvalue(), width=1280, height=826, seq=1, ts=0.0)
+
+    im = Image.new("RGB", (1280, 826), (120, 120, 125))
+    d = ImageDraw.Draw(im)
+    d.rectangle([310, 80, 810, 760], fill=(255, 255, 255))
+    b0 = _detect_canvas_bbox(_frame(im))
+    # sketch strokes inside the canvas must not shrink/change the detected canvas bbox
+    d.line([(560, 200), (545, 150), (575, 130), (600, 160)], fill=(0, 0, 0), width=6)
+    d.line([(400, 300), (520, 600)], fill=(0, 0, 0), width=6)
+    d.line([(700, 120), (760, 700)], fill=(0, 0, 0), width=6)
+    b1 = _detect_canvas_bbox(_frame(im))
+    assert b0 is not None and b1 is not None
+    assert abs(b1[0] - b0[0]) <= 8 and abs(b1[1] - b0[1]) <= 8
+    assert abs(b1[2] - b0[2]) <= 8 and abs(b1[3] - b0[3]) <= 8
